@@ -30,7 +30,7 @@ typedef struct DeathboobsOperationKey {
 typedef struct DeathboobsOperationRequest {
     DeathboobsOperationKey key;
     u16 kind;
-    /* SHA-256 of the operation's canonical arguments, computed by the caller. */
+    /* SHA-256 of the operation's canonical arguments. */
     u8 fingerprint[DEATHBOOBS_OPERATION_FINGERPRINT_SIZE];
 } DeathboobsOperationRequest;
 
@@ -57,6 +57,7 @@ typedef enum DeathboobsGroupOperationKind {
 
 typedef struct DeathboobsGroupCommand {
     u64 operation_id;
+    /* Retained for source compatibility. Commands derive the digest from their inputs. */
     u8 fingerprint[DEATHBOOBS_OPERATION_FINGERPRINT_SIZE];
 } DeathboobsGroupCommand;
 
@@ -77,6 +78,8 @@ typedef struct DeathboobsGroupUpdateInput {
 } DeathboobsGroupUpdateInput;
 
 typedef ErrorCode (*DeathboobsGroupVisitor)(const DeathboobsGroup *group, void *context);
+typedef ErrorCode (*DeathboobsParticipantVisitor)(const DeathboobsParticipant *participant,
+                                                  void *context);
 typedef ErrorCode (*DeathboobsMembershipVisitor)(const DeathboobsGroupMembership *membership,
                                                  void *context);
 
@@ -179,8 +182,8 @@ ErrorCode deathboobs_database_close(DeathboobsDatabase **database);
 ErrorCode deathboobs_database_get_operation_result(DeathboobsDatabase *database,
     const DeathboobsOperationKey *key, DeathboobsOperationResult *out_result);
 
-/* Call before validating mutable state. CORE_NOT_FOUND permits a new write;
- * CORE_ALREADY_EXISTS means the key was used with a different kind or digest.
+/* Looks up a stored result with a known kind and digest. Typed mutations derive
+ * their own digests. CORE_ALREADY_EXISTS means a different kind or digest.
  */
 ErrorCode deathboobs_database_replay_operation(DeathboobsDatabase *database,
     const DeathboobsOperationRequest *request, DeathboobsOperationResult *out_result);
@@ -196,6 +199,11 @@ ErrorCode deathboobs_database_get_participant(DeathboobsDatabase *database,
     DeathboobsParticipantId id, DeathboobsParticipant *out_participant);
 ErrorCode deathboobs_database_find_participant(DeathboobsDatabase *database,
     const String *stable_id, DeathboobsParticipant *out_participant);
+/* Visits every registered participant in ascending ID order, including those
+ * without memberships. Same callback lifetime and rules as visit_groups.
+ */
+ErrorCode deathboobs_database_visit_participants(DeathboobsDatabase *database,
+    DeathboobsParticipantVisitor visitor, void *context);
 
 /* Exact retries return the original snapshot. A stale version or a reused
  * operation key with another fingerprint returns CORE_ALREADY_EXISTS.

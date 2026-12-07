@@ -8,6 +8,7 @@
 #include "../internal/group_record.h"
 #include "../internal/invitation_record.h"
 #include "../internal/membership_record.h"
+#include "../internal/operation_fingerprint.h"
 #include "../internal/operation_record.h"
 #include "../internal/participant_record.h"
 
@@ -1525,6 +1526,33 @@ ErrorCode deathboobs_database_find_participant(DeathboobsDatabase *database,
                             out_participant);
 }
 
+ErrorCode deathboobs_database_visit_participants(DeathboobsDatabase *database,
+    DeathboobsParticipantVisitor visitor, void *context) {
+    ErrorCode error = ready(database, true);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (visitor == NULL) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    const ParticipantEntry *entries =
+        (const ParticipantEntry *)database->participants.memory.data;
+    database->visiting = true;
+    for (usize i = 0; i < database->participant_count; ++i) {
+        DeathboobsParticipant participant;
+        error = load_participant(database, &entries[i], NULL, &participant);
+        if (error != CORE_OK) {
+            break;
+        }
+        error = visitor(&participant, context);
+        if (error != CORE_OK) {
+            break;
+        }
+    }
+    database->visiting = false;
+    return error;
+}
+
 static void initialize_participant(DeathboobsParticipant *participant, DeathboobsParticipantId id,
     const String *stable_id, const String *display_name) {
     deathboobs_bytes_zero(participant, sizeof(*participant));
@@ -1591,28 +1619,34 @@ static ErrorCode append_record(DeathboobsDatabase *database,
 
 static ErrorCode init_group_request(DeathboobsGroupId group_id,
     DeathboobsParticipantId author_id, const DeathboobsGroupCommand *command, u16 kind,
-    DeathboobsOperationRequest *request) {
+    DeathboobsOperationRequest *request, OperationFingerprint *fingerprint) {
     if (author_id == 0 || command == NULL || command->operation_id == 0) {
         return CORE_INVALID_ARGUMENT;
     }
     request->key = (DeathboobsOperationKey){author_id, group_id, command->operation_id};
     request->kind = kind;
-    deathboobs_bytes_copy(request->fingerprint, command->fingerprint, sizeof(request->fingerprint));
+    u8 prefix[4];
+    put_u16_le(prefix, 1); /* Canonical argument layout version. */
+    put_u16_le(prefix + 2, kind);
+    operation_fingerprint_init(fingerprint);
+    operation_fingerprint_bytes(fingerprint, prefix, sizeof(prefix));
     return CORE_OK;
 }
 
-static ErrorCode replay_group_command(DeathboobsDatabase *database, DeathboobsGroupId group_id,
-    DeathboobsParticipantId author_id, const DeathboobsGroupCommand *command, u16 kind,
-    DeathboobsOperationRequest *request, DeathboobsGroup *out_group, DeathboobsWriteResult *result) {
-    if (out_group == NULL) {
-        return CORE_INVALID_ARGUMENT;
-    }
-    ErrorCode error = init_group_request(group_id, author_id, command, kind, request);
-    if (error != CORE_OK) {
-        return error;
-    }
+static void fingerprint_group_map(OperationFingerprint *fingerprint, const DeathboobsMapSettings *map) {
+    u8 bytes[DB_GROUP_MAP_SIZE];
+    encode_group_map(bytes, map);
+    operation_fingerprint_bytes(fingerprint, bytes, sizeof(bytes));
+}
+
+static void fingerprint_string(OperationFingerprint *fingerprint, const String *value) {
+    operation_fingerprint_blob(fingerprint, value->data, (u32)value->length);
+}
+
+static ErrorCode replay_group_command(DeathboobsDatabase *database,
+    const DeathboobsOperationRequest *request, DeathboobsGroup *out_group, DeathboobsWriteResult *result) {
     DeathboobsOperationResult saved;
-    error = deathboobs_database_replay_operation(database, request, &saved);
+    ErrorCode error = deathboobs_database_replay_operation(database, request, &saved);
     if (error != CORE_OK) {
         return error;
     }
@@ -1622,7 +1656,8 @@ static ErrorCode replay_group_command(DeathboobsDatabase *database, DeathboobsGr
     if (error != CORE_OK) {
         return error;
     }
-    if (group.owner_id != author_id || (group_id != 0 && group.id != group_id) ||
+    if (group.owner_id != request->key.author_id ||
+        (request->key.group_id != 0 && group.id != request->key.group_id) ||
         group.state_version != saved.state_version || group.map_state_version != saved.map_version) {
         return CORE_INVALID_ARGUMENT;
     }
@@ -1663,8 +1698,12 @@ ErrorCode deathboobs_database_create_group(DeathboobsDatabase *database,
     if (error != CORE_OK) {
         return error;
     }
-    if (input == NULL || !record_text_valid(input->owner_stable_id.data,
-        input->owner_stable_id.length, DEATHBOOBS_PARTICIPANT_STABLE_ID_MAX_BYTES)) {
+    if (input == NULL || out_group == NULL || !record_text_valid(input->owner_stable_id.data,
+        input->owner_stable_id.length, DEATHBOOBS_PARTICIPANT_STABLE_ID_MAX_BYTES) ||
+        !record_text_valid(input->name.data, input->name.length, DEATHBOOBS_GROUP_NAME_MAX_BYTES) ||
+        !map_settings_valid(&input->map) ||
+        (input->owner_display_name.length != 0 && !record_text_valid(input->owner_display_name.data,
+            input->owner_display_name.length, DEATHBOOBS_PARTICIPANT_NAME_MAX_BYTES))) {
         return CORE_INVALID_ARGUMENT;
     }
     usize owner_position;
@@ -1678,15 +1717,23 @@ ErrorCode deathboobs_database_create_group(DeathboobsDatabase *database,
     DeathboobsParticipantId owner_id = owner_exists ? owners[owner_position].reference.id
                                                    : database->max_participant_id + 1;
     DeathboobsOperationRequest request;
-    error = replay_group_command(database, 0, owner_id, command,
-        DEATHBOOBS_OPERATION_CREATE_GROUP, &request, out_group, result);
+    OperationFingerprint fingerprint;
+    error = init_group_request(0, owner_id, command, DEATHBOOBS_OPERATION_CREATE_GROUP,
+                               &request, &fingerprint);
+    if (error != CORE_OK) {
+        return error;
+    }
+    fingerprint_string(&fingerprint, &input->owner_stable_id);
+    fingerprint_string(&fingerprint, &input->owner_display_name);
+    fingerprint_string(&fingerprint, &input->name);
+    operation_fingerprint_u64(&fingerprint, input->created_at);
+    fingerprint_group_map(&fingerprint, &input->map);
+    operation_fingerprint_finish(&fingerprint, request.fingerprint);
+    error = replay_group_command(database, &request, out_group, result);
     if (error != CORE_NOT_FOUND) {
         return error;
     }
-    if (!record_text_valid(input->name.data, input->name.length, DEATHBOOBS_GROUP_NAME_MAX_BYTES) ||
-        !map_settings_valid(&input->map) ||
-        (!owner_exists && !record_text_valid(input->owner_display_name.data,
-            input->owner_display_name.length, DEATHBOOBS_PARTICIPANT_NAME_MAX_BYTES))) {
+    if (!owner_exists && input->owner_display_name.length == 0) {
         return CORE_INVALID_ARGUMENT;
     }
     if (database->max_group_id == DEATHBOOBS_ID_MAX || database->max_session_id == DEATHBOOBS_ID_MAX) {
@@ -1779,12 +1826,32 @@ ErrorCode deathboobs_database_update_group(DeathboobsDatabase *database,
     if (error != CORE_OK) {
         return error;
     }
-    if (input == NULL || input->group_id == 0) {
+    if (input == NULL || input->group_id == 0 || out_group == NULL ||
+        (input->name && !record_text_valid(input->name->data, input->name->length,
+                                          DEATHBOOBS_GROUP_NAME_MAX_BYTES)) ||
+        (input->map && !map_settings_valid(input->map))) {
         return CORE_INVALID_ARGUMENT;
     }
     DeathboobsOperationRequest request;
-    error = replay_group_command(database, input->group_id, input->author_id, command,
-        DEATHBOOBS_OPERATION_UPDATE_GROUP, &request, out_group, result);
+    OperationFingerprint fingerprint;
+    error = init_group_request(input->group_id, input->author_id, command,
+        DEATHBOOBS_OPERATION_UPDATE_GROUP, &request, &fingerprint);
+    if (error != CORE_OK) {
+        return error;
+    }
+    operation_fingerprint_u64(&fingerprint, input->expected_state_version);
+    u8 has_name = input->name != NULL;
+    operation_fingerprint_bytes(&fingerprint, &has_name, 1);
+    if (has_name) {
+        fingerprint_string(&fingerprint, input->name);
+    }
+    u8 has_map = input->map != NULL;
+    operation_fingerprint_bytes(&fingerprint, &has_map, 1);
+    if (has_map) {
+        fingerprint_group_map(&fingerprint, input->map);
+    }
+    operation_fingerprint_finish(&fingerprint, request.fingerprint);
+    error = replay_group_command(database, &request, out_group, result);
     if (error != CORE_NOT_FOUND) {
         return error;
     }
@@ -1798,10 +1865,7 @@ ErrorCode deathboobs_database_update_group(DeathboobsDatabase *database,
     if (input->expected_state_version != group.state_version) {
         return CORE_ALREADY_EXISTS;
     }
-    if ((input->name && !record_text_valid(input->name->data, input->name->length,
-                                               DEATHBOOBS_GROUP_NAME_MAX_BYTES)) ||
-        (input->map && (!map_settings_valid(input->map) ||
-                        !same_physical_frame(input->map, &group.map)))) {
+    if (input->map && !same_physical_frame(input->map, &group.map)) {
         return CORE_INVALID_ARGUMENT;
     }
     bool name_changed = input->name && !same_group_name(&group, input->name->data, input->name->length);
@@ -1829,12 +1893,19 @@ ErrorCode deathboobs_database_close_group(DeathboobsDatabase *database,
     if (error != CORE_OK) {
         return error;
     }
-    if (group_id == 0) {
+    if (group_id == 0 || out_group == NULL) {
         return CORE_INVALID_ARGUMENT;
     }
     DeathboobsOperationRequest request;
-    error = replay_group_command(database, group_id, author_id, command,
-        DEATHBOOBS_OPERATION_CLOSE_GROUP, &request, out_group, result);
+    OperationFingerprint fingerprint;
+    error = init_group_request(group_id, author_id, command, DEATHBOOBS_OPERATION_CLOSE_GROUP,
+                               &request, &fingerprint);
+    if (error != CORE_OK) {
+        return error;
+    }
+    operation_fingerprint_u64(&fingerprint, closed_at);
+    operation_fingerprint_finish(&fingerprint, request.fingerprint);
+    error = replay_group_command(database, &request, out_group, result);
     if (error != CORE_NOT_FOUND) {
         return error;
     }
@@ -2021,10 +2092,18 @@ static ErrorCode change_invitation(DeathboobsDatabase *database, DeathboobsGroup
         return CORE_INVALID_ARGUMENT;
     }
     DeathboobsOperationRequest request;
-    error = init_group_request(group_id, author_id, command, kind, &request);
+    OperationFingerprint fingerprint;
+    error = init_group_request(group_id, author_id, command, kind, &request, &fingerprint);
     if (error != CORE_OK) {
         return error;
     }
+    if (creating) {
+        operation_fingerprint_bytes(&fingerprint, verifier->bytes, sizeof(verifier->bytes));
+    } else {
+        operation_fingerprint_u64(&fingerprint, id);
+    }
+    operation_fingerprint_u64(&fingerprint, at);
+    operation_fingerprint_finish(&fingerprint, request.fingerprint);
     error = replay_invitation_command(database, &request, id, out_invitation, result);
     if (error != CORE_NOT_FOUND) {
         return error;
@@ -2180,10 +2259,17 @@ static ErrorCode change_group_membership(DeathboobsDatabase *database,
         return CORE_INVALID_ARGUMENT;
     }
     DeathboobsOperationRequest request;
-    error = init_group_request(group_id, author_id, command, kind, &request);
+    OperationFingerprint fingerprint;
+    error = init_group_request(group_id, author_id, command, kind, &request, &fingerprint);
     if (error != CORE_OK) {
         return error;
     }
+    operation_fingerprint_u64(&fingerprint, participant_id);
+    operation_fingerprint_u64(&fingerprint, at);
+    if (invited) {
+        operation_fingerprint_bytes(&fingerprint, verifier->bytes, sizeof(verifier->bytes));
+    }
+    operation_fingerprint_finish(&fingerprint, request.fingerprint);
     error = replay_membership_command(database, &request, participant_id, adding,
                                       out_membership, result);
     if (error != CORE_NOT_FOUND) {
@@ -2531,16 +2617,12 @@ ErrorCode deathboobs_database_save_group_detection(DeathboobsDatabase *database,
         return CORE_INVALID_ARGUMENT;
     }
     DeathboobsOperationRequest request;
+    OperationFingerprint fingerprint;
     error = init_group_request(input->group_id, input->author_id, command,
-                               DEATHBOOBS_OPERATION_SAVE_GROUP_DETECTION, &request);
+                               DEATHBOOBS_OPERATION_SAVE_GROUP_DETECTION, &request, &fingerprint);
     if (error != CORE_OK) {
         return error;
     }
-    error = replay_group_detection_command(database, &request, out_detection, result);
-    if (error != CORE_NOT_FOUND) {
-        return error;
-    }
-
     DeathboobsGroupDetectionResult record;
     deathboobs_bytes_zero(&record, sizeof(record));
     DeathboobsGroupDetection *detection = &record.detection;
@@ -2548,7 +2630,29 @@ ErrorCode deathboobs_database_save_group_detection(DeathboobsDatabase *database,
     detection->author_id = input->author_id;
     detection->coordinate_system_id = input->coordinate_system_id;
     detection->has_confidence = input->has_confidence;
-    initialize_detection(&detection->measurement, 0, &input->measurement);
+    if (!input->has_confidence && input->measurement.confidence != 0) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    /* A fixed placeholder lets the measurement codec validate and normalize
+     * the input before a detection ID is allocated.
+     */
+    initialize_detection(&detection->measurement, DEATHBOOBS_ID_MIN, &input->measurement);
+    u8 measurement[DEATHBOOBS_DETECTION_ENCODED_MAX_SIZE];
+    usize measurement_size;
+    error = deathboobs_detection_encode(&detection->measurement, measurement,
+                                        sizeof(measurement), &measurement_size);
+    if (error != CORE_OK) {
+        return error;
+    }
+    operation_fingerprint_u64(&fingerprint, input->coordinate_system_id);
+    u8 has_confidence = input->has_confidence;
+    operation_fingerprint_bytes(&fingerprint, &has_confidence, 1);
+    operation_fingerprint_blob(&fingerprint, measurement, (u32)measurement_size);
+    operation_fingerprint_finish(&fingerprint, request.fingerprint);
+    error = replay_group_detection_command(database, &request, out_detection, result);
+    if (error != CORE_NOT_FOUND) {
+        return error;
+    }
     DeathboobsGroup group;
     usize group_position, session_position;
     error = validate_group_detection_context(database, detection, &group,

@@ -9,6 +9,8 @@
 #include "legacy_database_fixture.h"
 #include "../fakes/punos_faults.h"
 #include "../../src/internal/database_write.h"
+#include "../../src/internal/operation_fingerprint.h"
+#include "../../src/internal/operation_record.h"
 #include "../../src/internal/participant_record.h"
 
 #define TEST_DB "/tmp/deathboobs_database_runtime.db"
@@ -172,6 +174,21 @@ static void check_operation_scopes(void)
     EXPECT(78, file_remove(&path) == CORE_OK && fake_no_resources());
 }
 
+typedef struct ParticipantVisit {
+    usize count;
+    bool stop;
+} ParticipantVisit;
+
+static ErrorCode collect_participant(const DeathboobsParticipant *participant, void *context)
+{
+    ParticipantVisit *visit = context;
+    ++visit->count;
+    if (participant->id != visit->count || participant->stable_id_size == 0) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    return visit->stop ? CORE_INTERRUPTED : CORE_OK;
+}
+
 static void check_participants(void)
 {
     DeathboobsDatabase *database = NULL;
@@ -229,6 +246,15 @@ static void check_participants(void)
     EXPECT(102, deathboobs_database_open(&path, &database) == CORE_OK);
     EXPECT(103, deathboobs_database_find_participant(database, &max_id, &participant) == CORE_OK &&
                 participant.id == 3 && participant.display_name_size == max_name.length);
+    ParticipantVisit visit = {.stop = true};
+    EXPECT(251, deathboobs_database_visit_participants(database, collect_participant, &visit) ==
+                CORE_INTERRUPTED && visit.count == 1);
+    visit = (ParticipantVisit){0};
+    fake_fail(FAKE_READ, TEST_DB, 1, CORE_TIMEOUT, 0);
+    EXPECT(252, deathboobs_database_visit_participants(database, collect_participant, &visit) ==
+                CORE_TIMEOUT && visit.count == 0);
+    EXPECT(253, deathboobs_database_visit_participants(database, collect_participant, &visit) == CORE_OK &&
+                visit.count == 3); /* None of these participants has joined a group. */
     EXPECT(104, deathboobs_database_close(&database) == CORE_OK);
     EXPECT(105, file_remove(&path) == CORE_OK && fake_no_resources());
 }
@@ -379,9 +405,8 @@ static void check_group_lifecycle(void)
     EXPECT(162, deathboobs_database_update_group(database, &update, &map_cmd,
                                                  &group, &result) == CORE_OK);
     EXPECT(163, !group.closed && group.state_version == 3 && group.map_state_version == 2);
-    DeathboobsGroupCommand changed_cmd = map_cmd;
-    ++changed_cmd.fingerprint[0];
-    EXPECT(164, deathboobs_database_update_group(database, &update, &changed_cmd,
+    ++new_map.orientation;
+    EXPECT(164, deathboobs_database_update_group(database, &update, &map_cmd,
                                                  &group, &result) == CORE_ALREADY_EXISTS);
 
     const DeathboobsGroupCommand second_cmd = {.operation_id = 6, .fingerprint = {6}};
@@ -654,6 +679,37 @@ extern long write(int fd, const void *buffer, __SIZE_TYPE__ size);
         }                                                                            \
     } while (0)
 
+static void check_operation_fingerprint_vectors(void)
+{
+    const u8 expected_short[] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+    };
+    const u8 expected_blocks[] = {
+        0xbc, 0xe0, 0xaf, 0xf1, 0x9c, 0xf5, 0xaa, 0x6a, 0x74, 0x69, 0xa3, 0x0d, 0x61, 0xd0, 0x4e, 0x43,
+        0x76, 0xe4, 0xbb, 0xf6, 0x38, 0x10, 0x52, 0xee, 0x9e, 0x7f, 0x33, 0x92, 0x5c, 0x95, 0x4d, 0x52,
+    };
+    OperationFingerprint fingerprint;
+    u8 digest[DEATHBOOBS_OPERATION_FINGERPRINT_SIZE];
+    operation_fingerprint_init(&fingerprint);
+    operation_fingerprint_bytes(&fingerprint, "abc", 3);
+    operation_fingerprint_finish(&fingerprint, digest);
+    for (usize i = 0; i < sizeof(digest); ++i) {
+        EXPECT_WORKFLOW(digest[i] == expected_short[i]);
+    }
+    u8 bytes[100];
+    for (usize i = 0; i < sizeof(bytes); ++i) {
+        bytes[i] = (u8)i;
+    }
+    operation_fingerprint_init(&fingerprint);
+    operation_fingerprint_bytes(&fingerprint, bytes, 19);
+    operation_fingerprint_bytes(&fingerprint, bytes + 19, sizeof(bytes) - 19);
+    operation_fingerprint_finish(&fingerprint, digest);
+    for (usize i = 0; i < sizeof(digest); ++i) {
+        EXPECT_WORKFLOW(digest[i] == expected_blocks[i]);
+    }
+}
+
 typedef enum WorkflowStep {
     WORKFLOW_CREATE,
     WORKFLOW_INVITE,
@@ -794,6 +850,39 @@ static void check_workflow_objects(DeathboobsDatabase *database, WorkflowStep st
     }
 }
 
+static void check_legacy_workflow_digest(DeathboobsDatabase **database, const GroupWorkflow *workflow)
+{
+    const DeathboobsGroupCommand legacy_command = workflow_command(WORKFLOW_DETECTION);
+    const DeathboobsOperationKey key = {
+        .author_id = workflow->member.id, .group_id = workflow->group.id,
+        .operation_id = legacy_command.operation_id
+    };
+    DeathboobsOperationResult operation;
+    EXPECT_WORKFLOW(deathboobs_database_get_operation_result(*database, &key, &operation) == CORE_OK);
+    deathboobs_bytes_copy(operation.request.fingerprint, legacy_command.fingerprint,
+                         sizeof(operation.request.fingerprint));
+    EXPECT_WORKFLOW(deathboobs_database_close(database) == CORE_OK);
+
+    /* Earlier versions stored the caller digest in the same record format. */
+    DeathboobsStorage *storage = NULL;
+    DeathboobsPage page;
+    EXPECT_WORKFLOW(encode_operation_record(&operation, &page) == CORE_OK);
+    EXPECT_WORKFLOW(deathboobs_storage_open(&path, &storage) == CORE_OK);
+    EXPECT_WORKFLOW(deathboobs_storage_page_count(storage, &page.id) == CORE_OK);
+    EXPECT_WORKFLOW(deathboobs_storage_page_write(storage, &page) == CORE_OK);
+    EXPECT_WORKFLOW(deathboobs_storage_close(&storage) == CORE_OK);
+
+    EXPECT_WORKFLOW(deathboobs_database_open(&path, database) == CORE_OK);
+    EXPECT_WORKFLOW(deathboobs_database_get_operation_result(*database, &key, &operation) == CORE_OK &&
+        operation.request.fingerprint[0] == legacy_command.fingerprint[0] &&
+        operation.state_version == workflow->detection.state_version);
+    DeathboobsGroupDetectionResult replay;
+    DeathboobsWriteResult result;
+    EXPECT_WORKFLOW(deathboobs_database_save_group_detection(*database, &workflow->input, &legacy_command,
+        &replay, &result) == CORE_ALREADY_EXISTS && result.outcome == DEATHBOOBS_WRITE_NOT_SAVED);
+    check_workflow_objects(*database, WORKFLOW_DETECTION, true);
+}
+
 static void check_workflow_retry(void)
 {
     DeathboobsDatabase *database = NULL;
@@ -828,9 +917,11 @@ static void check_workflow_retry(void)
 
     DeathboobsGroupDetectionInput changed = workflow.input;
     ++changed.measurement.x;
-    ++command.fingerprint[0];
     EXPECT_WORKFLOW(deathboobs_database_save_group_detection(database, &changed, &command,
         &replay, &result) == CORE_ALREADY_EXISTS && result.outcome == DEATHBOOBS_WRITE_NOT_SAVED);
+    ++command.fingerprint[0];
+    EXPECT_WORKFLOW(deathboobs_database_save_group_detection(database, &workflow.input, &command,
+        &replay, &result) == CORE_OK && replay.point.id == workflow.detection.point.id);
 
     DeathboobsMapSnapshotPoint points[2];
     DeathboobsMapSnapshotPage snapshot;
@@ -846,6 +937,7 @@ static void check_workflow_retry(void)
         map->origin_north == 3000 && map->anchor_x == 20 && map->anchor_y == 40 &&
         map->min_x == -100 && map->min_y == -100 && map->max_x == 100 && map->max_y == 100 &&
         map->scale_ppm == DEATHBOOBS_MAP_SCALE_ONE && map->orientation == 9000);
+    check_legacy_workflow_digest(&database, &workflow);
     EXPECT_WORKFLOW(deathboobs_database_close(&database) == CORE_OK);
     EXPECT_WORKFLOW(file_remove(&path) == CORE_OK && fake_no_resources());
 }
@@ -1073,6 +1165,7 @@ int main(void)
     check_group_lifecycle();
     check_membership_lifecycle();
     check_invitation_lifecycle();
+    check_operation_fingerprint_vectors();
     check_workflow_retry();
     check_workflow_recovery();
     check_legacy_database_image();
