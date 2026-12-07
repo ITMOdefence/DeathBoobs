@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PUNOS_ROOT: ${{ github.workspace }}/vendor/PUNos
+
+    steps:
+      - name: Check out DeathBoobs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned PUNos revision
+        id: punos
+        shell: bash
+        run: |
+          ref="$(cat punos.ref)"
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Check out PUNos
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ITMOdefence/PUNos
+          ref: ${{ steps.punos.outputs.ref }}
+          path: vendor/PUNos
+          persist-credentials: false
+
+      - name: Unit and freestanding tests
+        run: sh tests/run.sh
+
+      - name: Host integration and recovery tests
+        run: make check-host PUNOS_DIR="$PUNOS_ROOT"
+
+      - name: Native storage and transaction tests
+        run: make check PUNOS_DIR="$PUNOS_ROOT"
