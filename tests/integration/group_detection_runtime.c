@@ -52,6 +52,115 @@ static void check_corrupt_link(void)
     EXPECT(6, deathboobs_database_open(&path, &database) == CORE_INVALID_ARGUMENT && !database);
 }
 
+static void check_map_snapshot(void)
+{
+    DeathboobsDatabase *database = NULL;
+    DeathboobsWriteResult result;
+    DeathboobsGroup group, other;
+    DeathboobsGroupCreateInput create = {
+        .owner_stable_id = {"snapshot-owner", 14}, .owner_display_name = {"Owner", 5},
+        .name = {"Map", 3}, .created_at = 1000,
+        .map = {.map_id = 1, .map_version = 1, .coordinate_system_id = 7,
+                .min_x = -100, .min_y = -100, .max_x = 100, .max_y = 100,
+                .scale_ppm = DEATHBOOBS_MAP_SCALE_ONE},
+    };
+    const DeathboobsGroupCommand first_cmd = {.operation_id = 1, .fingerprint = {1}};
+    const DeathboobsGroupCommand other_cmd = {.operation_id = 2, .fingerprint = {2}};
+    EXPECT(47, deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT(48, deathboobs_database_create_group(database, &create, &first_cmd, &group, &result) == CORE_OK);
+    EXPECT(49, deathboobs_database_create_group(database, &create, &other_cmd, &other, &result) == CORE_OK);
+    DeathboobsMapSnapshotPoint points[2];
+    DeathboobsMapSnapshotPage page = {0};
+    EXPECT(50, deathboobs_database_read_map_snapshot(database, other.id, NULL, points, 2, &page) == CORE_OK &&
+               page.status == DEATHBOOBS_MAP_SNAPSHOT_EMPTY && page.point_count == 0 &&
+               page.settings.map_id == create.map.map_id && page.map_state_version == 1 &&
+               page.cursor.last_point_id == 0);
+    EXPECT(51, deathboobs_database_read_map_snapshot(database, 99, NULL, points, 2, &page) == CORE_NOT_FOUND &&
+               page.status == DEATHBOOBS_MAP_SNAPSHOT_EMPTY && page.group_id == other.id);
+    EXPECT(52, deathboobs_database_read_map_snapshot(database, group.id, NULL, points, 0,
+                                                     &page) == CORE_INVALID_ARGUMENT);
+
+    DeathboobsGroupDetectionInput input = {
+        .measurement = {.timestamp = 1100, .has_frame_reference = true,
+                        .frame_reference_size = 1, .frame_reference = {0xa5}},
+        .author_id = group.owner_id, .coordinate_system_id = create.map.coordinate_system_id
+    };
+    DeathboobsGroupDetectionResult detection;
+    for (usize i = 0; i < 4; ++i) {
+        const DeathboobsGroup *target = i == 1 ? &other : &group;
+        input.group_id = target->id;
+        input.measurement.session_id = target->session.id;
+        input.measurement.x = (i32)i;
+        DeathboobsGroupCommand cmd = {.operation_id = 3 + i, .fingerprint = {(u8)(3 + i)}};
+        EXPECT(53, deathboobs_database_save_group_detection(database, &input, &cmd,
+                                                            &detection, &result) == CORE_OK);
+    }
+
+    EXPECT(54, deathboobs_database_read_map_snapshot(database, group.id, NULL, points, 1, &page) == CORE_OK &&
+               page.status == DEATHBOOBS_MAP_SNAPSHOT_MORE && page.point_count == 1 &&
+               points[0].id == 1 && points[0].detection_id == 1 &&
+               points[0].type == DEATHBOOBS_MAP_POINT_TYPE_DETECTION && points[0].x == 0 &&
+               page.cursor.last_point_id == 1 && page.cursor.group_id == group.id &&
+               page.state_version == 4 && page.map_state_version == 4);
+    EXPECT(55, deathboobs_database_read_map_snapshot(database, other.id, &page.cursor, points, 2,
+                                                     &page) == CORE_INVALID_ARGUMENT);
+    DeathboobsMapSnapshotCursor bad_cursor = page.cursor;
+    bad_cursor.last_point_id = 2; /* Point 2 belongs to the other group. */
+    EXPECT(56, deathboobs_database_read_map_snapshot(database, group.id, &bad_cursor, points, 2,
+                                                     &page) == CORE_INVALID_ARGUMENT);
+    EXPECT(69, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(70, deathboobs_database_open(&path, &database) == CORE_OK);
+
+    const String renamed = {"Renamed", 7};
+    DeathboobsGroupUpdateInput update = {
+        .group_id = group.id, .author_id = group.owner_id, .expected_state_version = 4, .name = &renamed,
+    };
+    const DeathboobsGroupCommand rename_cmd = {.operation_id = 7, .fingerprint = {7}};
+    EXPECT(57, deathboobs_database_update_group(database, &update, &rename_cmd,
+                                                 &group, &result) == CORE_OK && group.state_version == 5);
+    /* Read the group page and the first point, then fail reading the second point. */
+    const usize reads_per_page = (DEATHBOOBS_PAGE_SIZE + FAKE_READ_CHUNK - 1) / FAKE_READ_CHUNK;
+    fake_fail(FAKE_READ, TEST_DB, 2 * reads_per_page + 1, CORE_TIMEOUT, 0);
+    EXPECT(58, deathboobs_database_read_map_snapshot(database, group.id, &page.cursor, points, 2,
+                                                     &page) == CORE_TIMEOUT);
+    EXPECT(59, page.status == DEATHBOOBS_MAP_SNAPSHOT_MORE && page.cursor.last_point_id == 1 &&
+               page.point_count == 1 && page.state_version == 4);
+    EXPECT(60, deathboobs_database_read_map_snapshot(database, group.id, &page.cursor, points, 2,
+                                                     &page) == CORE_OK &&
+               page.status == DEATHBOOBS_MAP_SNAPSHOT_END && page.point_count == 2 &&
+               points[0].id == 3 && points[1].id == 4 && page.cursor.last_point_id == 4 &&
+               page.state_version == 4 && page.map_state_version == 4);
+    EXPECT(61, deathboobs_database_read_map_snapshot(database, group.id, &page.cursor, points, 2,
+                                                     &page) == CORE_OK &&
+               page.status == DEATHBOOBS_MAP_SNAPSHOT_END && page.point_count == 0);
+
+    DeathboobsMapSettings settings = create.map;
+    settings.scale_ppm *= 2;
+    update.name = NULL;
+    update.map = &settings;
+    update.expected_state_version = 5;
+    const DeathboobsGroupCommand map_cmd = {.operation_id = 8, .fingerprint = {8}};
+    EXPECT(62, deathboobs_database_update_group(database, &update, &map_cmd, &group, &result) == CORE_OK);
+    EXPECT(63, deathboobs_database_read_map_snapshot(database, group.id, &page.cursor, points, 2,
+                                                     &page) == CORE_OK &&
+               page.status == DEATHBOOBS_MAP_SNAPSHOT_RESTART && page.point_count == 0 &&
+               page.cursor.group_id == 0 && page.cursor.last_point_id == 0 &&
+               page.settings.scale_ppm == settings.scale_ppm &&
+               page.state_version == 6 && page.map_state_version == 5);
+    EXPECT(64, deathboobs_database_read_map_snapshot(database, group.id, NULL, points, 1, &page) == CORE_OK &&
+               page.status == DEATHBOOBS_MAP_SNAPSHOT_MORE && points[0].id == 1 &&
+               page.settings.scale_ppm == settings.scale_ppm);
+
+    const DeathboobsGroupCommand another_point = {.operation_id = 9, .fingerprint = {9}};
+    EXPECT(65, deathboobs_database_save_group_detection(database, &input, &another_point,
+                                                        &detection, &result) == CORE_OK);
+    EXPECT(66, deathboobs_database_read_map_snapshot(database, group.id, &page.cursor, points, 2,
+                                                     &page) == CORE_OK &&
+               page.status == DEATHBOOBS_MAP_SNAPSHOT_RESTART && page.map_state_version == 6);
+    EXPECT(67, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(68, file_remove(&path) == CORE_OK && fake_no_resources());
+}
+
 int main(void)
 {
     DeathboobsDatabase *database = NULL;
@@ -186,6 +295,7 @@ int main(void)
     EXPECT(44, deathboobs_database_close(&database) == CORE_OK);
     check_corrupt_link();
     EXPECT(45, file_remove(&path) == CORE_OK && fake_no_resources());
+    check_map_snapshot();
     check_passed();
     return 0;
 }

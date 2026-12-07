@@ -106,6 +106,38 @@ typedef struct DeathboobsGroupDetectionInput {
 
 typedef ErrorCode (*DeathboobsMapPointVisitor)(const DeathboobsMapPoint *point, void *context);
 
+typedef struct DeathboobsMapSnapshotPoint {
+    DeathboobsMapPointId id;
+    DeathboobsDetectionId detection_id;
+    DeathboobsMapPointType type;
+    i32 x;
+    i32 y;
+} DeathboobsMapSnapshotPoint;
+
+typedef struct DeathboobsMapSnapshotCursor {
+    DeathboobsGroupId group_id;
+    u64 state_version;
+    u64 map_state_version;
+    DeathboobsMapPointId last_point_id;
+} DeathboobsMapSnapshotCursor;
+
+typedef enum DeathboobsMapSnapshotStatus {
+    DEATHBOOBS_MAP_SNAPSHOT_MORE = 1,
+    DEATHBOOBS_MAP_SNAPSHOT_END = 2,
+    DEATHBOOBS_MAP_SNAPSHOT_EMPTY = 3,
+    DEATHBOOBS_MAP_SNAPSHOT_RESTART = 4
+} DeathboobsMapSnapshotStatus;
+
+typedef struct DeathboobsMapSnapshotPage {
+    DeathboobsGroupId group_id;
+    DeathboobsMapSettings settings;
+    u64 state_version;
+    u64 map_state_version;
+    usize point_count;
+    DeathboobsMapSnapshotStatus status;
+    DeathboobsMapSnapshotCursor cursor;
+} DeathboobsMapSnapshotPage;
+
 /*
  * Called in ascending (timestamp, detection_id) order. record is a borrowed
  * snapshot valid only for this call; copy it to retain it. A non-CORE_OK return
@@ -255,6 +287,19 @@ ErrorCode deathboobs_database_get_map_point(DeathboobsDatabase *database,
  */
 ErrorCode deathboobs_database_visit_group_points(DeathboobsDatabase *database,
     DeathboobsGroupId group_id, DeathboobsMapPointVisitor visitor, void *context);
+
+/* Pass NULL cursor to start. MORE and END return points in ascending ID order.
+ * The last nonempty page returns END. Continuing from its cursor returns END
+ * with zero points. EMPTY means the initial page had no points. RESTART
+ * returns current settings and versions with zero points and a cleared cursor.
+ * A continuation keeps the captured state version while the map version matches.
+ * CORE_NOT_FOUND means the group is absent. On error out_page is unchanged and
+ * the caller must discard any points written to the buffer. Cursor may point
+ * to out_page->cursor. point_capacity must be positive.
+ */
+ErrorCode deathboobs_database_read_map_snapshot(DeathboobsDatabase *database,
+    DeathboobsGroupId group_id, const DeathboobsMapSnapshotCursor *cursor,
+    DeathboobsMapSnapshotPoint *points, usize point_capacity, DeathboobsMapSnapshotPage *out_page);
 
 /*
  * Mutations validate input, reserve index memory, then perform one append via

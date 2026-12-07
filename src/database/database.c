@@ -2694,6 +2694,88 @@ ErrorCode deathboobs_database_visit_group_points(DeathboobsDatabase *database,
     return error;
 }
 
+ErrorCode deathboobs_database_read_map_snapshot(DeathboobsDatabase *database,
+    DeathboobsGroupId group_id, const DeathboobsMapSnapshotCursor *cursor,
+    DeathboobsMapSnapshotPoint *points, usize point_capacity, DeathboobsMapSnapshotPage *out_page) {
+    ErrorCode error = ready(database, false);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (group_id == 0 || points == NULL || point_capacity == 0 || out_page == NULL ||
+        (cursor != NULL && (cursor->group_id != group_id || cursor->map_state_version == 0 ||
+                            cursor->state_version < cursor->map_state_version ||
+                            cursor->last_point_id == 0))) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    usize group_position;
+    if (!find_group(database, group_id, &group_position)) {
+        return CORE_NOT_FOUND;
+    }
+    DeathboobsGroup group;
+    error = load_group(database, &groups(database)[group_position], &group);
+    if (error != CORE_OK) {
+        return error == CORE_NOT_FOUND ? CORE_IO_ERROR : error;
+    }
+
+    DeathboobsMapSnapshotPage page;
+    deathboobs_bytes_zero(&page, sizeof(page));
+    page.group_id = group_id;
+    deathboobs_bytes_copy(&page.settings, &group.map, sizeof(page.settings));
+    page.state_version = group.state_version;
+    page.map_state_version = group.map_state_version;
+    if (cursor != NULL && cursor->map_state_version != group.map_state_version) {
+        page.status = DEATHBOOBS_MAP_SNAPSHOT_RESTART;
+        deathboobs_bytes_copy(out_page, &page, sizeof(page));
+        return CORE_OK;
+    }
+
+    GroupPointEntry key = {.group_id = group_id, .point_id = cursor ? cursor->last_point_id : 0};
+    usize position = group_point_position(&database->group_points, database->group_point_count,
+                                        &key, GROUP_POINT_BY_GROUP);
+    const GroupPointEntry *entries = (const GroupPointEntry *)database->group_points.memory.data;
+    if (cursor != NULL) {
+        if (cursor->state_version > group.state_version || position == database->group_point_count ||
+            entries[position].group_id != group_id || entries[position].point_id != cursor->last_point_id) {
+            return CORE_INVALID_ARGUMENT;
+        }
+        ++position;
+        page.state_version = cursor->state_version;
+        deathboobs_bytes_copy(&page.cursor, cursor, sizeof(page.cursor));
+    }
+
+    while (page.point_count < point_capacity && position < database->group_point_count &&
+           entries[position].group_id == group_id) {
+        DeathboobsGroupDetectionResult record;
+        error = load_group_detection(database, &entries[position], &record);
+        if (error != CORE_OK) {
+            return error == CORE_NOT_FOUND ? CORE_IO_ERROR : error;
+        }
+        const DeathboobsMapPoint *point = &record.point;
+        DeathboobsMapSnapshotPoint *out_point = &points[page.point_count];
+        deathboobs_bytes_zero(out_point, sizeof(*out_point));
+        out_point->id = point->id;
+        out_point->detection_id = point->detection_id;
+        out_point->type = point->type;
+        out_point->x = point->x;
+        out_point->y = point->y;
+        ++page.point_count;
+        ++position;
+    }
+    if (page.point_count != 0) {
+        page.cursor = (DeathboobsMapSnapshotCursor){
+            group_id, page.state_version, page.map_state_version, entries[position - 1].point_id
+        };
+    }
+    if (position < database->group_point_count && entries[position].group_id == group_id) {
+        page.status = DEATHBOOBS_MAP_SNAPSHOT_MORE;
+    } else {
+        page.status = cursor == NULL && page.point_count == 0
+            ? DEATHBOOBS_MAP_SNAPSHOT_EMPTY : DEATHBOOBS_MAP_SNAPSHOT_END;
+    }
+    deathboobs_bytes_copy(out_page, &page, sizeof(page));
+    return CORE_OK;
+}
+
 static bool same_session(const DeathboobsGameSession *left,
                           const DeathboobsGameSession *right) {
     return left->id == right->id && left->started_at == right->started_at &&
