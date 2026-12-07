@@ -6,6 +6,7 @@
 #include <deathboobs/transaction.h>
 #include <sys/file.h>
 
+#include "legacy_database_fixture.h"
 #include "../fakes/punos_faults.h"
 #include "../../src/internal/database_write.h"
 #include "../../src/internal/participant_record.h"
@@ -640,6 +641,345 @@ static void check_invitation_lifecycle(void)
     EXPECT(247, file_remove(&path) == CORE_OK && fake_no_resources());
 }
 
+extern long write(int fd, const void *buffer, __SIZE_TYPE__ size);
+
+#define WORKFLOW_STRINGIFY(value) #value
+#define WORKFLOW_LINE(value) WORKFLOW_STRINGIFY(value)
+#define EXPECT_WORKFLOW(condition)                                                   \
+    do {                                                                             \
+        if (!(condition)) {                                                          \
+            const char message[] = __FILE__ ":" WORKFLOW_LINE(__LINE__) ": " #condition "\n"; \
+            (void)write(2, message, sizeof(message) - 1);                             \
+            check_fail(250);                                                         \
+        }                                                                            \
+    } while (0)
+
+typedef enum WorkflowStep {
+    WORKFLOW_CREATE,
+    WORKFLOW_INVITE,
+    WORKFLOW_JOIN,
+    WORKFLOW_DETECTION,
+    WORKFLOW_CLOSE
+} WorkflowStep;
+
+typedef struct GroupWorkflow {
+    DeathboobsGroup group;
+    DeathboobsParticipant member;
+    DeathboobsGroupDetectionInput input;
+    DeathboobsGroupDetectionResult detection;
+} GroupWorkflow;
+
+static const DeathboobsGroupCreateInput workflow_create = {
+    .owner_stable_id = {"flow:owner", 10},
+    .owner_display_name = {"Owner", 5},
+    .name = {"Workflow", 8},
+    .created_at = 1000,
+    .map = {.map_id = 4, .map_version = 2, .coordinate_system_id = 7,
+            .origin_east = -5000, .origin_north = 3000, .anchor_x = 20, .anchor_y = 40,
+            .min_x = -100, .min_y = -100, .max_x = 100, .max_y = 100,
+            .scale_ppm = DEATHBOOBS_MAP_SCALE_ONE, .orientation = 9000},
+};
+static const String workflow_member_identity = {"flow:member", 11};
+static const String workflow_member_name = {"Member", 6};
+static const DeathboobsInvitationVerifier workflow_invitation = {.bytes = {9}};
+
+static DeathboobsGroupCommand workflow_command(WorkflowStep step)
+{
+    return (DeathboobsGroupCommand){.operation_id = (u64)step + 1,
+                                   .fingerprint = {(u8)(step + 1)}};
+}
+
+static ErrorCode run_workflow_step(DeathboobsDatabase *database, GroupWorkflow *workflow,
+    WorkflowStep step, DeathboobsWriteResult *result)
+{
+    DeathboobsGroupCommand command = workflow_command(step);
+    DeathboobsGroup *group = &workflow->group;
+    switch (step) {
+    case WORKFLOW_CREATE:
+        return deathboobs_database_create_group(database, &workflow_create, &command, group, result);
+    case WORKFLOW_INVITE: {
+        DeathboobsInvitation invitation;
+        return deathboobs_database_create_invitation(database, group->id, group->owner_id,
+            &workflow_invitation, 1050, &command, &invitation, result);
+    }
+    case WORKFLOW_JOIN: {
+        DeathboobsGroupMembership membership;
+        return deathboobs_database_join_group_by_invitation(database, group->id, workflow->member.id,
+            &workflow_invitation, 1100, &command, &membership, result);
+    }
+    case WORKFLOW_DETECTION:
+        workflow->input = (DeathboobsGroupDetectionInput){
+            .group_id = group->id, .author_id = workflow->member.id,
+            .coordinate_system_id = group->map.coordinate_system_id,
+            .measurement = {.session_id = group->session.id, .timestamp = 1200, .x = -20, .y = 30}
+        };
+        return deathboobs_database_save_group_detection(database, &workflow->input, &command,
+                                                        &workflow->detection, result);
+    case WORKFLOW_CLOSE:
+        return deathboobs_database_close_group(database, group->id, group->owner_id,
+                                               1300, &command, group, result);
+    }
+    return CORE_INVALID_ARGUMENT;
+}
+
+static void register_workflow_member(DeathboobsDatabase *database, GroupWorkflow *workflow)
+{
+    DeathboobsWriteResult result;
+    EXPECT_WORKFLOW(deathboobs_database_register_participant(database, &workflow_member_identity,
+        &workflow_member_name, &workflow->member, &result) == CORE_OK);
+    EXPECT_WORKFLOW(workflow->member.id == 2);
+}
+
+static void check_workflow_objects(DeathboobsDatabase *database, WorkflowStep step, bool saved)
+{
+    bool group_exists = step != WORKFLOW_CREATE || saved;
+    bool member_joined = step > WORKFLOW_JOIN || (step == WORKFLOW_JOIN && saved);
+    bool detection_exists = step > WORKFLOW_DETECTION || (step == WORKFLOW_DETECTION && saved);
+    bool closed = step == WORKFLOW_CLOSE && saved;
+    ErrorCode group_result = group_exists ? CORE_OK : CORE_NOT_FOUND;
+    DeathboobsGroup group;
+    DeathboobsGameSession session;
+    DeathboobsParticipant owner;
+    DeathboobsGroupMembership membership;
+    EXPECT_WORKFLOW(deathboobs_database_get_group(database, 1, &group) == group_result);
+    EXPECT_WORKFLOW(deathboobs_database_get_session(database, 1, &session) == group_result);
+    EXPECT_WORKFLOW(deathboobs_database_find_participant(database, &workflow_create.owner_stable_id,
+                                                         &owner) == group_result);
+    EXPECT_WORKFLOW(deathboobs_database_get_group_membership(database, 1, 1, &membership) == group_result);
+    if (group_exists) {
+        EXPECT_WORKFLOW(group.owner_id == 1 && group.session.id == 1 && group.closed == closed &&
+            group.created_at == 1000 && group.name_size == workflow_create.name.length &&
+            group.name[0] == 'W' && group.state_version == (u64)step + saved &&
+            group.map_state_version == (detection_exists ? 2 : 1));
+        EXPECT_WORKFLOW(session.status == (closed ? DEATHBOOBS_SESSION_STATUS_FINISHED
+                                                  : DEATHBOOBS_SESSION_STATUS_ACTIVE) &&
+                        session.has_finished_at == closed && session.finished_at == (closed ? 1300 : 0) &&
+                        group.session.status == session.status && group.session.finished_at == session.finished_at);
+        EXPECT_WORKFLOW(owner.id == 1 && membership.role == DEATHBOOBS_GROUP_ROLE_OWNER &&
+                        membership.active && membership.joined_at == 1000);
+    }
+    if (step >= WORKFLOW_JOIN) {
+        DeathboobsInvitation invitation;
+        EXPECT_WORKFLOW(deathboobs_database_find_invitation(database, &workflow_invitation,
+                                                           &invitation) == CORE_OK &&
+                         invitation.group_id == 1 && !invitation.revoked);
+    }
+    EXPECT_WORKFLOW(deathboobs_database_get_group_membership(database, 1, 2, &membership) ==
+                    (member_joined ? CORE_OK : CORE_NOT_FOUND));
+    if (member_joined) {
+        EXPECT_WORKFLOW(membership.active && membership.role == DEATHBOOBS_GROUP_ROLE_MEMBER &&
+                        membership.joined_at == 1100);
+    }
+    DeathboobsGroupDetection detection;
+    DeathboobsMapPoint point;
+    ErrorCode detection_result = detection_exists ? CORE_OK : CORE_NOT_FOUND;
+    EXPECT_WORKFLOW(deathboobs_database_get_group_detection(database, 1, &detection) == detection_result);
+    EXPECT_WORKFLOW(deathboobs_database_get_map_point(database, 1, &point) == detection_result);
+    if (detection_exists) {
+        EXPECT_WORKFLOW(detection.measurement.id == point.detection_id && detection.point_id == point.id &&
+                        detection.group_id == 1 && point.group_id == 1 && detection.author_id == 2 &&
+                        detection.measurement.session_id == 1 && point.session_id == 1 &&
+                        detection.coordinate_system_id == 7 && point.coordinate_system_id == 7 &&
+                        detection.measurement.timestamp == 1200 && !detection.has_confidence &&
+                        point.type == DEATHBOOBS_MAP_POINT_TYPE_DETECTION && point.x == -20 && point.y == 30);
+    }
+    if (group_exists) {
+        DeathboobsMapSnapshotPoint points[2];
+        DeathboobsMapSnapshotPage snapshot;
+        EXPECT_WORKFLOW(deathboobs_database_read_map_snapshot(database, 1, NULL, points, 2,
+                                                             &snapshot) == CORE_OK);
+        EXPECT_WORKFLOW(snapshot.status == (detection_exists ? DEATHBOOBS_MAP_SNAPSHOT_END
+                                                            : DEATHBOOBS_MAP_SNAPSHOT_EMPTY) &&
+                        snapshot.point_count == (detection_exists ? 1 : 0));
+    }
+}
+
+static void check_workflow_retry(void)
+{
+    DeathboobsDatabase *database = NULL;
+    GroupWorkflow workflow = {0};
+    DeathboobsParticipant owner;
+    DeathboobsWriteResult result;
+    EXPECT_WORKFLOW(deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT_WORKFLOW(deathboobs_database_register_participant(database, &workflow_create.owner_stable_id,
+        &workflow_create.owner_display_name, &owner, &result) == CORE_OK && owner.id == 1);
+    EXPECT_WORKFLOW(run_workflow_step(database, &workflow, WORKFLOW_CREATE, &result) == CORE_OK);
+    EXPECT_WORKFLOW(run_workflow_step(database, &workflow, WORKFLOW_INVITE, &result) == CORE_OK);
+    register_workflow_member(database, &workflow);
+    EXPECT_WORKFLOW(run_workflow_step(database, &workflow, WORKFLOW_JOIN, &result) == CORE_OK);
+    EXPECT_WORKFLOW(run_workflow_step(database, &workflow, WORKFLOW_DETECTION, &result) == CORE_OK);
+    EXPECT_WORKFLOW(deathboobs_database_close(&database) == CORE_OK);
+    EXPECT_WORKFLOW(deathboobs_database_open(&path, &database) == CORE_OK);
+    check_workflow_objects(database, WORKFLOW_DETECTION, true);
+    DeathboobsParticipant member;
+    EXPECT_WORKFLOW(deathboobs_database_find_participant(database, &workflow_member_identity,
+                                                         &member) == CORE_OK &&
+                    member.id == workflow.member.id && member.display_name_size == workflow_member_name.length &&
+                    member.display_name[0] == 'M');
+
+    DeathboobsGroupCommand command = workflow_command(WORKFLOW_DETECTION);
+    DeathboobsGroupDetectionResult replay;
+    EXPECT_WORKFLOW(deathboobs_database_save_group_detection(database, &workflow.input, &command,
+        &replay, &result) == CORE_OK && result.outcome == DEATHBOOBS_WRITE_SAVED);
+    EXPECT_WORKFLOW(replay.detection.measurement.id == workflow.detection.detection.measurement.id &&
+        replay.detection.point_id == workflow.detection.detection.point_id &&
+        replay.point.id == workflow.detection.point.id && replay.state_version == workflow.detection.state_version &&
+        replay.map_state_version == workflow.detection.map_state_version);
+
+    DeathboobsGroupDetectionInput changed = workflow.input;
+    ++changed.measurement.x;
+    ++command.fingerprint[0];
+    EXPECT_WORKFLOW(deathboobs_database_save_group_detection(database, &changed, &command,
+        &replay, &result) == CORE_ALREADY_EXISTS && result.outcome == DEATHBOOBS_WRITE_NOT_SAVED);
+
+    DeathboobsMapSnapshotPoint points[2];
+    DeathboobsMapSnapshotPage snapshot;
+    EXPECT_WORKFLOW(deathboobs_database_read_map_snapshot(database, workflow.group.id, NULL, points, 2,
+                                                         &snapshot) == CORE_OK);
+    EXPECT_WORKFLOW(snapshot.status == DEATHBOOBS_MAP_SNAPSHOT_END && snapshot.point_count == 1 &&
+        points[0].id == workflow.detection.point.id && points[0].detection_id == replay.detection.measurement.id &&
+        points[0].x == -20 && points[0].y == 30);
+    const DeathboobsMapSettings *map = &snapshot.settings;
+    EXPECT_WORKFLOW(snapshot.state_version == replay.state_version &&
+        snapshot.map_state_version == replay.map_state_version && map->map_id == 4 &&
+        map->map_version == 2 && map->coordinate_system_id == 7 && map->origin_east == -5000 &&
+        map->origin_north == 3000 && map->anchor_x == 20 && map->anchor_y == 40 &&
+        map->min_x == -100 && map->min_y == -100 && map->max_x == 100 && map->max_y == 100 &&
+        map->scale_ppm == DEATHBOOBS_MAP_SCALE_ONE && map->orientation == 9000);
+    EXPECT_WORKFLOW(deathboobs_database_close(&database) == CORE_OK);
+    EXPECT_WORKFLOW(file_remove(&path) == CORE_OK && fake_no_resources());
+}
+
+typedef struct WorkflowFault {
+    FakeOperation operation;
+    const char *path;
+    usize nth;
+    usize partial;
+    bool durable_only;
+    bool saved;
+    DeathboobsWriteOutcome outcome;
+} WorkflowFault;
+
+static void check_workflow_recovery_case(WorkflowStep step, const WorkflowFault *fault)
+{
+    DeathboobsDatabase *database = NULL;
+    GroupWorkflow workflow = {0};
+    DeathboobsWriteResult result;
+    EXPECT_WORKFLOW(deathboobs_database_open(&path, &database) == CORE_OK);
+    if (step != WORKFLOW_CREATE) {
+        EXPECT_WORKFLOW(run_workflow_step(database, &workflow, WORKFLOW_CREATE, &result) == CORE_OK);
+        EXPECT_WORKFLOW(run_workflow_step(database, &workflow, WORKFLOW_INVITE, &result) == CORE_OK);
+        register_workflow_member(database, &workflow);
+        if (step != WORKFLOW_JOIN) {
+            EXPECT_WORKFLOW(run_workflow_step(database, &workflow, WORKFLOW_JOIN, &result) == CORE_OK);
+        }
+        if (step == WORKFLOW_CLOSE) {
+            EXPECT_WORKFLOW(run_workflow_step(database, &workflow, WORKFLOW_DETECTION, &result) == CORE_OK);
+        }
+    }
+    if (fault->nth != 0) {
+        fake_fail(fault->operation, fault->path, fault->nth, CORE_TIMEOUT, fault->partial);
+    }
+    EXPECT_WORKFLOW(run_workflow_step(database, &workflow, step, &result) ==
+                    (fault->nth == 0 ? CORE_OK : CORE_TIMEOUT));
+    EXPECT_WORKFLOW(result.outcome == fault->outcome);
+    if (fault->outcome == DEATHBOOBS_WRITE_UNKNOWN) {
+        EXPECT_WORKFLOW(!result.database_usable);
+    }
+    /* Restore the captured disk state after using close to release live handles. */
+    fake_capture_disk(fault->durable_only);
+    EXPECT_WORKFLOW(deathboobs_database_close(&database) == CORE_OK && fake_no_resources());
+    fake_restore_disk();
+    EXPECT_WORKFLOW(deathboobs_database_open(&path, &database) == CORE_OK);
+    check_workflow_objects(database, step, fault->saved);
+
+    const DeathboobsOperationKey key = {
+        .author_id = step == WORKFLOW_JOIN || step == WORKFLOW_DETECTION ? 2 : 1,
+        .group_id = step == WORKFLOW_CREATE ? 0 : 1, .operation_id = (u64)step + 1
+    };
+    DeathboobsOperationResult operation;
+    EXPECT_WORKFLOW(deathboobs_database_get_operation_result(database, &key, &operation) ==
+                    (fault->saved ? CORE_OK : CORE_NOT_FOUND));
+    if (fault->saved) {
+        static const u16 kinds[] = {DEATHBOOBS_OPERATION_CREATE_GROUP,
+            DEATHBOOBS_OPERATION_CREATE_INVITATION, DEATHBOOBS_OPERATION_JOIN_BY_INVITATION,
+            DEATHBOOBS_OPERATION_SAVE_GROUP_DETECTION, DEATHBOOBS_OPERATION_CLOSE_GROUP};
+        EXPECT_WORKFLOW(operation.request.kind == kinds[step] && operation.state_version == (u64)step + 1 &&
+            operation.map_version == (step >= WORKFLOW_DETECTION ? 2 : 1) && operation.response_size != 0);
+    }
+    EXPECT_WORKFLOW(run_workflow_step(database, &workflow, step, &result) == CORE_OK &&
+                    result.outcome == DEATHBOOBS_WRITE_SAVED);
+    check_workflow_objects(database, step, true);
+    EXPECT_WORKFLOW(deathboobs_database_get_operation_result(database, &key, &operation) == CORE_OK &&
+                    operation.state_version == (u64)step + 1);
+    EXPECT_WORKFLOW(deathboobs_database_close(&database) == CORE_OK);
+    EXPECT_WORKFLOW(file_remove(&journal) == CORE_NOT_FOUND);
+    EXPECT_WORKFLOW(file_remove(&path) == CORE_OK && fake_no_resources());
+}
+
+static void check_workflow_recovery(void)
+{
+    const WorkflowStep steps[] = {WORKFLOW_CREATE, WORKFLOW_JOIN, WORKFLOW_DETECTION, WORKFLOW_CLOSE};
+    const WorkflowFault faults[] = {
+        {.durable_only = true, .saved = true, .outcome = DEATHBOOBS_WRITE_SAVED},
+        {FAKE_WRITE, TEST_DB, 2, 24, true, false, DEATHBOOBS_WRITE_NOT_SAVED},
+        {FAKE_FLUSH, "/tmp/", 2, 0, true, false, DEATHBOOBS_WRITE_UNKNOWN},
+        {FAKE_FLUSH, "/tmp/", 2, 0, false, true, DEATHBOOBS_WRITE_UNKNOWN},
+    };
+    for (usize i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        for (usize j = 0; j < sizeof(faults) / sizeof(faults[0]); ++j) {
+            check_workflow_recovery_case(steps[i], &faults[j]);
+        }
+    }
+}
+
+static void check_legacy_database_image(void)
+{
+    FileHandle handle = NULL;
+    EXPECT_WORKFLOW(file_open(&path, FILE_OPEN_MODE_WRITE_TRUNCATE, FILE_DEFAULT_PERMISSIONS,
+                              &handle) == CORE_OK);
+    EXPECT_WORKFLOW(file_write_all(handle, (Bytes){legacy_database_image,
+                                                   sizeof(legacy_database_image)}) == CORE_OK);
+    EXPECT_WORKFLOW(file_close(&handle) == CORE_OK);
+    DeathboobsDatabase *database = NULL;
+    DeathboobsGameSession session;
+    DeathboobsDetection detection;
+    VisitState visit = {0};
+    EXPECT_WORKFLOW(deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT_WORKFLOW(deathboobs_database_get_session(database, 1, &session) == CORE_OK &&
+        session.status == DEATHBOOBS_SESSION_STATUS_FINISHED && session.started_at == 1000 &&
+        session.has_finished_at && session.finished_at == 1300);
+    EXPECT_WORKFLOW(deathboobs_database_get_detection(database, 1, &detection) == CORE_OK &&
+        detection.confidence == 0 && detection.timestamp == 1250 &&
+        detection.target_id == 7 && detection.x == -1200 && detection.y == 3400 &&
+        detection.has_frame_reference && detection.frame_reference_size == 2 &&
+        detection.frame_reference[0] == 'F' && detection.frame_reference[1] == '1');
+    EXPECT_WORKFLOW(deathboobs_database_visit_session_history(database, 1, collect, &visit) == CORE_OK &&
+                    visit.count == 1 && visit.id == 1);
+    visit = (VisitState){0};
+    EXPECT_WORKFLOW(deathboobs_database_visit_detections_between(database, 1250, 1250,
+                                                                 collect, &visit) == CORE_OK &&
+                    visit.count == 1 && visit.id == 1);
+    EXPECT_WORKFLOW(deathboobs_database_close(&database) == CORE_OK);
+
+    EXPECT_WORKFLOW(file_open(&path, FILE_OPEN_MODE_READ, 0, &handle) == CORE_OK);
+    u8 bytes[DEATHBOOBS_PAGE_SIZE];
+    usize offset = 0;
+    while (offset < sizeof(legacy_database_image)) {
+        usize length;
+        EXPECT_WORKFLOW(file_read(handle, (Bytes){bytes, sizeof(bytes)}, &length) == CORE_OK &&
+                        length > 0 && length <= sizeof(legacy_database_image) - offset);
+        for (usize i = 0; i < length; ++i) {
+            EXPECT_WORKFLOW(bytes[i] == legacy_database_image[offset + i]);
+        }
+        offset += length;
+    }
+    usize length;
+    EXPECT_WORKFLOW(file_read(handle, (Bytes){bytes, sizeof(bytes)}, &length) == CORE_OK && length == 0);
+    EXPECT_WORKFLOW(file_close(&handle) == CORE_OK);
+    EXPECT_WORKFLOW(file_remove(&path) == CORE_OK && fake_no_resources());
+}
+
 int main(void)
 {
     DeathboobsDatabase *database = NULL;
@@ -733,6 +1073,9 @@ int main(void)
     check_group_lifecycle();
     check_membership_lifecycle();
     check_invitation_lifecycle();
+    check_workflow_retry();
+    check_workflow_recovery();
+    check_legacy_database_image();
     check_passed();
     return 0;
 }
