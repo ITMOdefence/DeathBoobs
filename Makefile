@@ -100,7 +100,8 @@ $(BUILD_DIR)/record_codec.o: src/codec/record_codec.c include/deathboobs/record_
 $(BUILD_DIR)/database.o: src/database/database.c include/deathboobs/database.h \
                         include/deathboobs/record_codec.h include/deathboobs/transaction.h \
                         include/deathboobs/format.h src/internal/page_codec.h \
-                        src/internal/database_write.h Makefile | $(BUILD_DIR)
+                        src/internal/database_write.h src/internal/operation_record.h \
+                        Makefile | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 $(INTEGRATION_OBJECT): tests/integration/transaction_runtime.c \

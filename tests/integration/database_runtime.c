@@ -76,6 +76,100 @@ static void check_batch_write(FakeOperation operation, const char *fault_path,
     EXPECT(44, file_remove(&path) == CORE_OK && fake_no_resources());
 }
 
+static void check_operation_result(void)
+{
+    DeathboobsDatabase *database = NULL;
+    DeathboobsOperationResult operation = {
+        .request = {.key = {.author_id = 7, .operation_id = 31},
+                    .kind = 1, .fingerprint = {0x42}},
+        .state_version = 12, .map_version = 4,
+        .response_size = 1, .response = {1},
+    };
+    DeathboobsOperationResult replay = {0};
+    DeathboobsWriteResult write_result;
+    DeathboobsPageId first = 99;
+    DeathboobsGameSession session = {
+        .id = 1, .started_at = 1000, .status = DEATHBOOBS_SESSION_STATUS_ACTIVE
+    };
+    DeathboobsPage page = {.type = DEATHBOOBS_PAGE_TYPE_SESSIONS};
+    usize size;
+    EXPECT(45, deathboobs_game_session_encode(&session, page.payload,
+               sizeof(page.payload), &size) == CORE_OK);
+    page.payload_size = (u32)size;
+
+    EXPECT(46, deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT(47, deathboobs_database_replay_operation(database, &operation.request,
+                                                   &replay) == CORE_NOT_FOUND);
+    fake_fail(FAKE_WRITE, TEST_DB, 2, CORE_TIMEOUT, 24);
+    EXPECT(48, deathboobs_database_append_operation(database, &page, 1, &operation,
+                                            &first, &write_result) == CORE_TIMEOUT);
+    EXPECT(49, first == 99 && write_result.outcome == DEATHBOOBS_WRITE_NOT_SAVED);
+    EXPECT(50, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(51, deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT(52, deathboobs_database_get_session(database, 1, &session) == CORE_NOT_FOUND);
+    EXPECT(53, deathboobs_database_get_operation_result(database, &operation.request.key,
+                                                       &replay) == CORE_NOT_FOUND);
+
+    fake_fail(FAKE_FLUSH, "/tmp/", 2, CORE_TIMEOUT, 0);
+    EXPECT(54, deathboobs_database_append_operation(database, &page, 1, &operation,
+                                            &first, &write_result) == CORE_TIMEOUT);
+    EXPECT(55, first == 99 && write_result.outcome == DEATHBOOBS_WRITE_UNKNOWN &&
+               !write_result.database_usable);
+    EXPECT(56, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(57, deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT(58, deathboobs_database_finish_session(database, 1, 2000) == CORE_OK);
+    EXPECT(59, deathboobs_database_get_operation_result(database, &operation.request.key,
+                                                       &replay) == CORE_OK);
+    EXPECT(60, replay.state_version == 12 && replay.map_version == 4 &&
+               replay.response_size == 1 && replay.response[0] == 1);
+    EXPECT(61, deathboobs_database_replay_operation(database, &operation.request,
+                                                   &replay) == CORE_OK);
+    DeathboobsOperationRequest changed = operation.request;
+    ++changed.kind;
+    EXPECT(62, deathboobs_database_replay_operation(database, &changed,
+                                                   &replay) == CORE_ALREADY_EXISTS);
+    changed.kind = operation.request.kind;
+    ++changed.fingerprint[31];
+    EXPECT(63, deathboobs_database_replay_operation(database, &changed,
+                                                   &replay) == CORE_ALREADY_EXISTS);
+    EXPECT(64, replay.state_version == 12 && replay.response[0] == 1);
+    EXPECT(65, deathboobs_database_append_operation(database, &page, 1, &operation,
+                                            &first, &write_result) == CORE_ALREADY_EXISTS);
+    EXPECT(66, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(67, file_remove(&path) == CORE_OK && fake_no_resources());
+}
+
+static void check_operation_scopes(void)
+{
+    DeathboobsDatabase *database = NULL;
+    DeathboobsOperationResult operation = {.request = {.kind = 1}};
+    DeathboobsOperationResult loaded;
+    DeathboobsWriteResult result;
+    DeathboobsPageId first;
+    const DeathboobsOperationKey keys[] = {{7, 5, 1}, {9, 0, 1}, {7, 0, 1}};
+    const usize count = sizeof(keys) / sizeof(keys[0]);
+    EXPECT(68, deathboobs_database_open(&path, &database) == CORE_OK);
+    for (usize i = 0; i < count; ++i) {
+        operation.request.key = keys[i];
+        operation.state_version = i + 1;
+        EXPECT(69, deathboobs_database_append_operation(database, NULL, 0, &operation,
+                                                       &first, &result) == CORE_OK);
+        EXPECT(70, first == i + 1 && result.outcome == DEATHBOOBS_WRITE_SAVED);
+        EXPECT(71, deathboobs_database_replay_operation(database, &operation.request,
+                                                       &loaded) == CORE_OK);
+        EXPECT(72, loaded.state_version == i + 1);
+    }
+    EXPECT(73, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(74, deathboobs_database_open(&path, &database) == CORE_OK);
+    for (usize i = 0; i < count; ++i) {
+        EXPECT(75, deathboobs_database_get_operation_result(database, &keys[i],
+                                                           &loaded) == CORE_OK);
+        EXPECT(76, loaded.state_version == i + 1);
+    }
+    EXPECT(77, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(78, file_remove(&path) == CORE_OK && fake_no_resources());
+}
+
 int main(void)
 {
     DeathboobsDatabase *database = NULL;
@@ -126,7 +220,9 @@ int main(void)
         u8 version;
         ErrorCode expected;
     } cases[] = {
-        {4, 1, 1, CORE_UNSUPPORTED},
+        {4, 1, 2, CORE_UNSUPPORTED},
+        {4, 99, 1, CORE_UNSUPPORTED},
+        {4, 1, 1, CORE_INVALID_ARGUMENT},
         {3, 1, 1, CORE_INVALID_ARGUMENT},
         {4, 0, 1, CORE_INVALID_ARGUMENT},
         {4, 1, 0, CORE_INVALID_ARGUMENT},
@@ -159,6 +255,8 @@ int main(void)
     check_batch_write(FAKE_WRITE, TEST_DB, 2, 24, DEATHBOOBS_WRITE_NOT_SAVED, true);
     check_batch_write(FAKE_FLUSH, "/tmp/", 2, 0, DEATHBOOBS_WRITE_UNKNOWN, false);
     check_batch_write(FAKE_FREE, NULL, 1, 0, DEATHBOOBS_WRITE_SAVED, false);
+    check_operation_result();
+    check_operation_scopes();
     check_passed();
     return 0;
 }

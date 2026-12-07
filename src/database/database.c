@@ -4,7 +4,7 @@
 #include <sys/memory.h>
 #include "../internal/bytes.h"
 #include "../internal/database_write.h"
-#include "../internal/page_codec.h"
+#include "../internal/operation_record.h"
 
 typedef struct SessionEntry {
     DeathboobsGameSession record;
@@ -19,6 +19,11 @@ typedef struct DetectionEntry {
     DeathboobsTimestamp timestamp;
     DeathboobsPageId page_id;
 } DetectionEntry;
+
+typedef struct OperationEntry {
+    DeathboobsOperationKey key;
+    DeathboobsPageId page_id;
+} OperationEntry;
 
 typedef struct Index {
     MemoryBlock memory;
@@ -39,8 +44,10 @@ struct DeathboobsDatabase {
     Index detections;
     Index session_history;
     Index time_history;
+    Index operations;
     usize session_count;
     usize detection_count;
+    usize operation_count;
     u64 page_count;
     u64 max_session_id;
     u64 max_detection_id;
@@ -330,17 +337,73 @@ static ErrorCode replay_detection(DeathboobsDatabase *database,
     return CORE_OK;
 }
 
-static ErrorCode replay_versioned_record(const DeathboobsPage *page) {
-    if (page->payload_size < 4) {
+static int compare_operation_keys(const DeathboobsOperationKey *left,
+                                  const DeathboobsOperationKey *right) {
+    if (left->author_id != right->author_id) {
+        return left->author_id < right->author_id ? -1 : 1;
+    }
+    if (left->group_id != right->group_id) {
+        return left->group_id < right->group_id ? -1 : 1;
+    }
+    if (left->operation_id != right->operation_id) {
+        return left->operation_id < right->operation_id ? -1 : 1;
+    }
+    return 0;
+}
+
+static bool find_operation(const DeathboobsDatabase *database,
+    const DeathboobsOperationKey *key, usize *position) {
+    const OperationEntry *entries = (const OperationEntry *)database->operations.memory.data;
+    usize low = 0;
+    usize high = database->operation_count;
+    while (low < high) {
+        usize middle = low + (high - low) / 2;
+        if (compare_operation_keys(&entries[middle].key, key) < 0) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    *position = low;
+    return low < database->operation_count &&
+           compare_operation_keys(&entries[low].key, key) == 0;
+}
+
+static ErrorCode reserve_operation(DeathboobsDatabase *database) {
+    if (database->operation_count == USIZE_MAX) {
+        return CORE_OVERFLOW;
+    }
+    return reserve(&database->operations, database->operation_count + 1,
+                   sizeof(OperationEntry));
+}
+
+static void insert_operation(DeathboobsDatabase *database, usize position,
+    const DeathboobsOperationKey *key, DeathboobsPageId page_id) {
+    OperationEntry *entries = (OperationEntry *)database->operations.memory.data;
+    for (usize i = database->operation_count; i > position; --i) {
+        entries[i] = entries[i - 1];
+    }
+    entries[position].key = *key;
+    entries[position].page_id = page_id;
+    ++database->operation_count;
+}
+
+static ErrorCode replay_versioned_record(DeathboobsDatabase *database,
+                                         const DeathboobsPage *page) {
+    DeathboobsOperationResult operation;
+    ErrorCode error = decode_operation_record(page, &operation);
+    if (error != CORE_OK) {
+        return error;
+    }
+    usize position;
+    if (find_operation(database, &operation.request.key, &position)) {
         return CORE_INVALID_ARGUMENT;
     }
-    u16 kind = get_u16_le(page->payload);
-    u16 version = get_u16_le(page->payload + 2);
-    if (kind == 0 || version == 0) {
-        return CORE_INVALID_ARGUMENT;
+    error = reserve_operation(database);
+    if (error == CORE_OK) {
+        insert_operation(database, position, &operation.request.key, page->id);
     }
-    /* No kind/version pairs are implemented yet. */
-    return CORE_UNSUPPORTED;
+    return error;
 }
 
 static ErrorCode rebuild(DeathboobsDatabase *database) {
@@ -375,7 +438,7 @@ static ErrorCode rebuild(DeathboobsDatabase *database) {
                 error = replay_detection(database, &record, page_id);
             }
         } else if (page.type == DEATHBOOBS_PAGE_TYPE_VERSIONED_RECORD) {
-            error = replay_versioned_record(&page);
+            error = replay_versioned_record(database, &page);
         } else {
             error = page.type == DEATHBOOBS_PAGE_TYPE_INVALID ?
                     CORE_INVALID_ARGUMENT : CORE_UNSUPPORTED;
@@ -456,11 +519,12 @@ ErrorCode deathboobs_database_close(DeathboobsDatabase **out_database) {
             return close_error;
         }
     }
-    Index *indexes[4];
+    Index *indexes[5];
     indexes[0] = &database->sessions;
     indexes[1] = &database->detections;
     indexes[2] = &database->session_history;
     indexes[3] = &database->time_history;
+    indexes[4] = &database->operations;
     for (usize i = 0; i < sizeof(indexes) / sizeof(indexes[0]); ++i) {
         ErrorCode error = memory_free(&indexes[i]->memory);
         if (error != CORE_OK) {
@@ -506,35 +570,39 @@ static ErrorCode finish_failed_write(DeathboobsDatabase *database,
     return error == CORE_OK ? original : error;
 }
 
-ErrorCode deathboobs_database_append_pages(DeathboobsDatabase *database,
-    const DeathboobsPage *pages, usize count, DeathboobsPageId *out_first_page_id,
-    DeathboobsWriteResult *result) {
+static ErrorCode prepare_write(DeathboobsDatabase *database, DeathboobsWriteResult *result) {
     if (result == NULL) {
         return CORE_INVALID_ARGUMENT;
     }
     result->outcome = DEATHBOOBS_WRITE_NOT_SAVED;
     result->database_usable = database && !database->closing && !database->poisoned;
-    ErrorCode error = ready(database, true);
-    if (error != CORE_OK) {
-        return error;
-    }
-    if (pages == NULL || count == 0 || out_first_page_id == NULL) {
+    return ready(database, true);
+}
+
+static ErrorCode append_pages(DeathboobsDatabase *database,
+    const DeathboobsPage *pages, usize count, const DeathboobsPage *operation_page,
+    DeathboobsPageId *out_first_page_id, DeathboobsWriteResult *result) {
+    if ((count != 0 && pages == NULL) || (count == 0 && operation_page == NULL) ||
+        out_first_page_id == NULL) {
         return CORE_INVALID_ARGUMENT;
     }
-    if (count > (u64)0xffffffffffffffffULL - database->page_count) {
+    u64 available = (u64)0xffffffffffffffffULL - database->page_count;
+    if (count > available || (operation_page != NULL && count == available)) {
         return CORE_OVERFLOW;
     }
-    error = deathboobs_transaction_begin(database->storage, NULL,
-                                         &database->pending);
+    u64 total = (u64)count + (operation_page != NULL);
+    ErrorCode error = deathboobs_transaction_begin(database->storage, NULL,
+                                                  &database->pending);
     if (error != CORE_OK) {
         return error;
     }
 
     DeathboobsPageId first_page_id = database->page_count + 1;
-    for (usize index = 0; index < count; ++index) {
+    for (u64 index = 0; index < total; ++index) {
+        const DeathboobsPage *page = index < count ? &pages[index] : operation_page;
         DeathboobsPageId page_id;
         error = deathboobs_transaction_page_append(database->pending,
-                                                    &pages[index], &page_id);
+                                                    page, &page_id);
         if (error != CORE_OK) {
             return finish_failed_write(database, error, result);
         }
@@ -546,9 +614,117 @@ ErrorCode deathboobs_database_append_pages(DeathboobsDatabase *database,
     if (error != CORE_OK) {
         return finish_failed_write(database, error, result);
     }
-    database->page_count += count;
+    database->page_count += total;
     *out_first_page_id = first_page_id;
     result->outcome = DEATHBOOBS_WRITE_SAVED;
+    return CORE_OK;
+}
+
+ErrorCode deathboobs_database_append_pages(DeathboobsDatabase *database,
+    const DeathboobsPage *pages, usize count, DeathboobsPageId *out_first_page_id,
+    DeathboobsWriteResult *result) {
+    ErrorCode error = prepare_write(database, result);
+    if (error != CORE_OK) {
+        return error;
+    }
+    return append_pages(database, pages, count, NULL, out_first_page_id, result);
+}
+
+ErrorCode deathboobs_database_append_operation(DeathboobsDatabase *database,
+    const DeathboobsPage *pages, usize count, const DeathboobsOperationResult *operation,
+    DeathboobsPageId *out_first_page_id, DeathboobsWriteResult *result) {
+    ErrorCode error = prepare_write(database, result);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (operation == NULL) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    DeathboobsPage page;
+    error = encode_operation_record(operation, &page);
+    if (error != CORE_OK) {
+        return error;
+    }
+    usize position;
+    if (find_operation(database, &operation->request.key, &position)) {
+        return CORE_ALREADY_EXISTS;
+    }
+    error = reserve_operation(database);
+    if (error != CORE_OK) {
+        return error;
+    }
+    error = append_pages(database, pages, count, &page, out_first_page_id, result);
+    if (error == CORE_OK) {
+        insert_operation(database, position, &operation->request.key,
+                         *out_first_page_id + count);
+    }
+    return error;
+}
+
+static ErrorCode load_operation(DeathboobsDatabase *database,
+    const DeathboobsOperationKey *key, DeathboobsOperationResult *operation) {
+    ErrorCode error = ready(database, false);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (key == NULL || !operation_key_valid(key)) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    usize position;
+    if (!find_operation(database, key, &position)) {
+        return CORE_NOT_FOUND;
+    }
+    const OperationEntry *entries = (const OperationEntry *)database->operations.memory.data;
+    DeathboobsPageId page_id = entries[position].page_id;
+    DeathboobsPage page;
+    error = deathboobs_storage_page_read(database->storage, page_id, &page);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (page_shape(&page, page_id) != CORE_OK ||
+        page.type != DEATHBOOBS_PAGE_TYPE_VERSIONED_RECORD) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    error = decode_operation_record(&page, operation);
+    if (error != CORE_OK) {
+        return error;
+    }
+    return compare_operation_keys(&operation->request.key, key) == 0
+        ? CORE_OK : CORE_INVALID_ARGUMENT;
+}
+
+ErrorCode deathboobs_database_get_operation_result(DeathboobsDatabase *database,
+    const DeathboobsOperationKey *key, DeathboobsOperationResult *out_result) {
+    if (out_result == NULL) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    DeathboobsOperationResult operation;
+    ErrorCode error = load_operation(database, key, &operation);
+    if (error == CORE_OK) {
+        deathboobs_bytes_copy(out_result, &operation, sizeof(operation));
+    }
+    return error;
+}
+
+ErrorCode deathboobs_database_replay_operation(DeathboobsDatabase *database,
+    const DeathboobsOperationRequest *request, DeathboobsOperationResult *out_result) {
+    if (request == NULL || request->kind == 0 || out_result == NULL) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    DeathboobsOperationResult operation;
+    ErrorCode error = load_operation(database, &request->key, &operation);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (operation.request.kind != request->kind) {
+        return CORE_ALREADY_EXISTS;
+    }
+    for (usize i = 0; i < DEATHBOOBS_OPERATION_FINGERPRINT_SIZE; ++i) {
+        if (operation.request.fingerprint[i] != request->fingerprint[i]) {
+            return CORE_ALREADY_EXISTS;
+        }
+    }
+    deathboobs_bytes_copy(out_result, &operation, sizeof(operation));
     return CORE_OK;
 }
 

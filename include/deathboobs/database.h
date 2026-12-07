@@ -18,6 +18,31 @@ typedef struct DeathboobsWriteResult {
     bool database_usable;
 } DeathboobsWriteResult;
 
+#define DEATHBOOBS_OPERATION_FINGERPRINT_SIZE 32
+#define DEATHBOOBS_OPERATION_RESPONSE_MAX_BYTES 3984
+
+typedef struct DeathboobsOperationKey {
+    u64 author_id;
+    u64 group_id; /* Zero for database-scoped operations such as group creation. */
+    u64 operation_id;
+} DeathboobsOperationKey;
+
+typedef struct DeathboobsOperationRequest {
+    DeathboobsOperationKey key;
+    u16 kind;
+    /* SHA-256 of the operation's canonical arguments, computed by the caller. */
+    u8 fingerprint[DEATHBOOBS_OPERATION_FINGERPRINT_SIZE];
+} DeathboobsOperationRequest;
+
+typedef struct DeathboobsOperationResult {
+    DeathboobsOperationRequest request;
+    u64 state_version;
+    u64 map_version;
+    u16 response_size;
+    /* Operation-specific response, including assigned IDs. */
+    u8 response[DEATHBOOBS_OPERATION_RESPONSE_MAX_BYTES];
+} DeathboobsOperationResult;
+
 /* Creation input: Database assigns id; all other rules match Detection. */
 typedef struct DeathboobsDetectionInput {
     DeathboobsSessionId session_id;
@@ -70,6 +95,16 @@ ErrorCode deathboobs_database_open(const String *path,
  * close is permitted. A pending failed rollback is retried before closing.
  */
 ErrorCode deathboobs_database_close(DeathboobsDatabase **database);
+
+/* Exact scoped lookup, including after recovery. Outputs change only on success. */
+ErrorCode deathboobs_database_get_operation_result(DeathboobsDatabase *database,
+    const DeathboobsOperationKey *key, DeathboobsOperationResult *out_result);
+
+/* Call before validating mutable state. CORE_NOT_FOUND permits a new write;
+ * CORE_ALREADY_EXISTS means the key was used with a different kind or digest.
+ */
+ErrorCode deathboobs_database_replay_operation(DeathboobsDatabase *database,
+    const DeathboobsOperationRequest *request, DeathboobsOperationResult *out_result);
 
 /*
  * Mutations validate input, reserve index memory, then perform one append via
