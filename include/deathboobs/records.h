@@ -11,9 +11,13 @@
 typedef u64 DeathboobsSessionId;
 typedef u64 DeathboobsDetectionId;
 typedef u64 DeathboobsTargetId;
+typedef u64 DeathboobsParticipantId;
+typedef u64 DeathboobsGroupId;
+typedef u64 DeathboobsInvitationId;
+typedef u64 DeathboobsMapPointId;
 typedef u64 DeathboobsTimestamp;
 
-/* All three ID types use this range. Zero is invalid, not an absence marker. */
+/* IDs use this range. Zero is invalid, not an absence marker. */
 #define DEATHBOOBS_ID_MIN ((u64)1)
 #define DEATHBOOBS_ID_MAX ((u64)0xffffffffffffffffULL)
 
@@ -51,6 +55,18 @@ typedef u64 DeathboobsTimestamp;
 #define DEATHBOOBS_FRAME_REFERENCE_MIN_BYTES ((u16)1)
 #define DEATHBOOBS_FRAME_REFERENCE_MAX_BYTES ((u16)256)
 
+#define DEATHBOOBS_PARTICIPANT_STABLE_ID_MAX_BYTES ((u16)256)
+#define DEATHBOOBS_PARTICIPANT_NAME_MAX_BYTES ((u16)128)
+
+/* Nonempty byte strings without embedded NUL. Each buffer ends in NUL. */
+typedef struct DeathboobsParticipant {
+    DeathboobsParticipantId id;
+    u16 stable_id_size;
+    u16 display_name_size;
+    char stable_id[DEATHBOOBS_PARTICIPANT_STABLE_ID_MAX_BYTES + 1];
+    char display_name[DEATHBOOBS_PARTICIPANT_NAME_MAX_BYTES + 1];
+} DeathboobsParticipant;
+
 /* The codec writes the documented one-byte value, never a native C enum. */
 typedef enum DeathboobsSessionStatus {
     DEATHBOOBS_SESSION_STATUS_ACTIVE = 1,
@@ -70,6 +86,70 @@ typedef struct DeathboobsGameSession {
     DeathboobsTimestamp finished_at;
     DeathboobsSessionStatus status;
 } DeathboobsGameSession;
+
+#define DEATHBOOBS_GROUP_NAME_MAX_BYTES ((u16)128)
+#define DEATHBOOBS_MAP_SCALE_ONE ((u32)1000000)
+
+typedef struct DeathboobsMapSettings {
+    u64 map_id;
+    u64 map_version;
+    u64 coordinate_system_id;
+    /* Physical origin and map anchor/bounds are in millimetres. */
+    i32 origin_east;
+    i32 origin_north;
+    i32 anchor_x;
+    i32 anchor_y;
+    i32 min_x;
+    i32 min_y;
+    i32 max_x;
+    i32 max_y;
+    u32 scale_ppm;
+    u32 orientation; /* Clockwise hundredths of a degree, [0, 36000). */
+} DeathboobsMapSettings;
+
+typedef struct DeathboobsGroup {
+    DeathboobsGroupId id;
+    DeathboobsParticipantId owner_id;
+    DeathboobsTimestamp owner_joined_at;
+    DeathboobsTimestamp created_at;
+    DeathboobsTimestamp closed_at;
+    bool closed;
+    u64 state_version;
+    u64 map_state_version;
+    DeathboobsGameSession session;
+    DeathboobsMapSettings map;
+    u16 name_size;
+    char name[DEATHBOOBS_GROUP_NAME_MAX_BYTES + 1];
+} DeathboobsGroup;
+
+typedef enum DeathboobsGroupRole {
+    DEATHBOOBS_GROUP_ROLE_OWNER = 1,
+    DEATHBOOBS_GROUP_ROLE_MEMBER = 2
+} DeathboobsGroupRole;
+
+typedef struct DeathboobsGroupMembership {
+    DeathboobsGroupId group_id;
+    DeathboobsParticipantId participant_id;
+    DeathboobsGroupRole role;
+    bool active;
+    DeathboobsTimestamp joined_at;
+    DeathboobsTimestamp left_at; /* Present only when active is false. */
+} DeathboobsGroupMembership;
+
+#define DEATHBOOBS_INVITATION_VERIFIER_SIZE 32
+
+/* A backend-computed verification value. Never pass the original code here. */
+typedef struct DeathboobsInvitationVerifier {
+    u8 bytes[DEATHBOOBS_INVITATION_VERIFIER_SIZE];
+} DeathboobsInvitationVerifier;
+
+typedef struct DeathboobsInvitation {
+    DeathboobsInvitationId id;
+    DeathboobsGroupId group_id;
+    DeathboobsTimestamp created_at;
+    DeathboobsTimestamp revoked_at; /* Present only when revoked is true. */
+    bool revoked;
+} DeathboobsInvitation;
 
 /*
  * An immutable detection in an existing active session. Database validates
@@ -100,5 +180,40 @@ typedef struct DeathboobsDetection {
     u16 frame_reference_size;
     u8 frame_reference[DEATHBOOBS_FRAME_REFERENCE_MAX_BYTES];
 } DeathboobsDetection;
+
+typedef struct DeathboobsGroupDetection {
+    DeathboobsDetection measurement;
+    DeathboobsGroupId group_id;
+    DeathboobsParticipantId author_id;
+    u64 coordinate_system_id;
+    DeathboobsMapPointId point_id;
+    /* A false flag means confidence is absent and its numeric field is zero. */
+    bool has_confidence;
+} DeathboobsGroupDetection;
+
+typedef enum DeathboobsMapPointType {
+    DEATHBOOBS_MAP_POINT_TYPE_DETECTION = 1
+} DeathboobsMapPointType;
+
+typedef struct DeathboobsMapPoint {
+    DeathboobsMapPointId id;
+    DeathboobsDetectionId detection_id;
+    DeathboobsGroupId group_id;
+    DeathboobsSessionId session_id;
+    u64 coordinate_system_id;
+    DeathboobsMapPointType type;
+    i32 x;
+    i32 y;
+    bool has_frame_reference;
+    u16 frame_reference_size;
+    u8 frame_reference[DEATHBOOBS_FRAME_REFERENCE_MAX_BYTES];
+} DeathboobsMapPoint;
+
+typedef struct DeathboobsGroupDetectionResult {
+    DeathboobsGroupDetection detection;
+    DeathboobsMapPoint point;
+    u64 state_version;
+    u64 map_state_version;
+} DeathboobsGroupDetectionResult;
 
 #endif

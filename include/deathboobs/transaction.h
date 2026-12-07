@@ -5,6 +5,12 @@
 
 typedef struct DeathboobsTransaction DeathboobsTransaction;
 
+typedef enum DeathboobsTransactionOutcome {
+    DEATHBOOBS_TRANSACTION_UNKNOWN,
+    DEATHBOOBS_TRANSACTION_NOT_COMMITTED,
+    DEATHBOOBS_TRANSACTION_COMMITTED
+} DeathboobsTransactionOutcome;
+
 /* Opens locked Storage and completes recovery before returning it. */
 ErrorCode deathboobs_transaction_open(const String *database_path,
                                       const String *journal_path,
@@ -33,6 +39,12 @@ ErrorCode deathboobs_transaction_rollback(DeathboobsTransaction **transaction);
 /* Reports whether rollback remains valid after a commit error. */
 ErrorCode deathboobs_transaction_can_rollback(
     const DeathboobsTransaction *transaction, bool *out_can_rollback);
+
+/* Reports the durable outcome of a transaction still held after an error.
+ * The outcome can be known even when cleanup must still be retried.
+ */
+DeathboobsTransactionOutcome deathboobs_transaction_outcome(
+    const DeathboobsTransaction *transaction);
 
 /* Recovers a published journal and removes abandoned staging files. */
 ErrorCode deathboobs_transaction_recover(DeathboobsStorage *storage,

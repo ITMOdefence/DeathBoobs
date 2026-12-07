@@ -398,3 +398,19 @@ ErrorCode deathboobs_transaction_can_rollback(
                         transaction->phase != TX_RELEASE_COMMIT;
     return CORE_OK;
 }
+
+DeathboobsTransactionOutcome deathboobs_transaction_outcome(
+    const DeathboobsTransaction *transaction)
+{
+    if (!transaction) {
+        return DEATHBOOBS_TRANSACTION_UNKNOWN;
+    }
+    if (transaction->phase == TX_RELEASE_COMMIT) {
+        return DEATHBOOBS_TRANSACTION_COMMITTED;
+    }
+    /* Database writes start only after the published journal is synced. */
+    if (transaction->phase == TX_RELEASE_ROLLBACK || !transaction->publish_synced) {
+        return DEATHBOOBS_TRANSACTION_NOT_COMMITTED;
+    }
+    return DEATHBOOBS_TRANSACTION_UNKNOWN;
+}

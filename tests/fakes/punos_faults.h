@@ -3,6 +3,8 @@
 
 #include <sys/core.h>
 
+#define FAKE_READ_CHUNK ((usize)137)
+
 typedef enum FakeOperation {
     FAKE_OPEN,
     FAKE_READ,

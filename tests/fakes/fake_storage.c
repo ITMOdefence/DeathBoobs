@@ -1,4 +1,5 @@
 #include "fake_backend_internal.h"
+#include "../../src/internal/page_codec.h"
 
 struct DeathboobsStorage {
     u64 marker;
@@ -104,8 +105,7 @@ ErrorCode fake_storage_seed_page(const DeathboobsPage *page) {
 }
 
 ErrorCode fake_storage_validate_page(const DeathboobsPage *page) {
-    if (page == NULL || page->type < DEATHBOOBS_PAGE_TYPE_METADATA ||
-        page->type > DEATHBOOBS_PAGE_TYPE_INDEX_RESERVED ||
+    if (page == NULL || !page_type_valid(page->type) ||
         page->payload_size > DEATHBOOBS_PAGE_PAYLOAD_SIZE) {
         return CORE_INVALID_ARGUMENT;
     }
