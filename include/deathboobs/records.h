@@ -120,6 +120,20 @@ typedef struct DeathboobsGroup {
     char name[DEATHBOOBS_GROUP_NAME_MAX_BYTES + 1];
 } DeathboobsGroup;
 
+typedef enum DeathboobsGroupRole {
+    DEATHBOOBS_GROUP_ROLE_OWNER = 1,
+    DEATHBOOBS_GROUP_ROLE_MEMBER = 2
+} DeathboobsGroupRole;
+
+typedef struct DeathboobsGroupMembership {
+    DeathboobsGroupId group_id;
+    DeathboobsParticipantId participant_id;
+    DeathboobsGroupRole role;
+    bool active;
+    DeathboobsTimestamp joined_at;
+    DeathboobsTimestamp left_at; /* Present only when active is false. */
+} DeathboobsGroupMembership;
+
 /*
  * An immutable detection in an existing active session. Database validates
  * timestamp >= session.started_at; the standalone codec validates only this

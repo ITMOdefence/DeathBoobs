@@ -102,7 +102,7 @@ $(BUILD_DIR)/database.o: src/database/database.c include/deathboobs/database.h \
                         include/deathboobs/format.h src/internal/page_codec.h \
                         src/internal/database_write.h src/internal/operation_record.h \
                         src/internal/participant_record.h src/internal/versioned_record.h \
-                        src/internal/group_record.h \
+                        src/internal/group_record.h src/internal/membership_record.h \
                         Makefile | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 

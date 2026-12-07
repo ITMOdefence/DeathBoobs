@@ -46,7 +46,9 @@ typedef struct DeathboobsOperationResult {
 typedef enum DeathboobsGroupOperationKind {
     DEATHBOOBS_OPERATION_CREATE_GROUP = 1,
     DEATHBOOBS_OPERATION_UPDATE_GROUP = 2,
-    DEATHBOOBS_OPERATION_CLOSE_GROUP = 3
+    DEATHBOOBS_OPERATION_CLOSE_GROUP = 3,
+    DEATHBOOBS_OPERATION_ADD_GROUP_MEMBER = 4,
+    DEATHBOOBS_OPERATION_LEAVE_GROUP = 5
 } DeathboobsGroupOperationKind;
 
 typedef struct DeathboobsGroupCommand {
@@ -71,6 +73,8 @@ typedef struct DeathboobsGroupUpdateInput {
 } DeathboobsGroupUpdateInput;
 
 typedef ErrorCode (*DeathboobsGroupVisitor)(const DeathboobsGroup *group, void *context);
+typedef ErrorCode (*DeathboobsMembershipVisitor)(const DeathboobsGroupMembership *membership,
+                                                 void *context);
 
 /* Creation input: Database assigns id; all other rules match Detection. */
 typedef struct DeathboobsDetectionInput {
@@ -171,6 +175,28 @@ ErrorCode deathboobs_database_get_map_settings(DeathboobsDatabase *database,
  */
 ErrorCode deathboobs_database_visit_groups(DeathboobsDatabase *database,
     DeathboobsGroupVisitor visitor, void *context);
+
+/* The authenticated owner adds a registered participant to an open group.
+ * The authenticated participant can leave their own membership. The owner
+ * keeps their membership. Exact retries replay the saved response.
+ */
+ErrorCode deathboobs_database_add_group_member(DeathboobsDatabase *database,
+    DeathboobsGroupId group_id, DeathboobsParticipantId author_id,
+    DeathboobsParticipantId participant_id, DeathboobsTimestamp joined_at,
+    const DeathboobsGroupCommand *command, DeathboobsGroupMembership *out_membership,
+    DeathboobsWriteResult *result);
+ErrorCode deathboobs_database_leave_group(DeathboobsDatabase *database,
+    DeathboobsGroupId group_id, DeathboobsParticipantId participant_id,
+    DeathboobsTimestamp left_at, const DeathboobsGroupCommand *command,
+    DeathboobsGroupMembership *out_membership, DeathboobsWriteResult *result);
+ErrorCode deathboobs_database_get_group_membership(DeathboobsDatabase *database,
+    DeathboobsGroupId group_id, DeathboobsParticipantId participant_id,
+    DeathboobsGroupMembership *out_membership);
+/* Visits active and former memberships in ascending participant ID order.
+ * The snapshot is borrowed. The same callback rules as visit_groups apply.
+ */
+ErrorCode deathboobs_database_visit_group_members(DeathboobsDatabase *database,
+    DeathboobsGroupId group_id, DeathboobsMembershipVisitor visitor, void *context);
 
 /*
  * Mutations validate input, reserve index memory, then perform one append via
