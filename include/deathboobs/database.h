@@ -106,6 +106,18 @@ ErrorCode deathboobs_database_get_operation_result(DeathboobsDatabase *database,
 ErrorCode deathboobs_database_replay_operation(DeathboobsDatabase *database,
     const DeathboobsOperationRequest *request, DeathboobsOperationResult *out_result);
 
+/* The backend verifies stable_id before calling. IDs compare byte-for-byte.
+ * A repeated registration returns the saved participant and display name
+ * with DEATHBOOBS_WRITE_SAVED. The participant output changes only on success.
+ */
+ErrorCode deathboobs_database_register_participant(DeathboobsDatabase *database,
+    const String *stable_id, const String *display_name,
+    DeathboobsParticipant *out_participant, DeathboobsWriteResult *result);
+ErrorCode deathboobs_database_get_participant(DeathboobsDatabase *database,
+    DeathboobsParticipantId id, DeathboobsParticipant *out_participant);
+ErrorCode deathboobs_database_find_participant(DeathboobsDatabase *database,
+    const String *stable_id, DeathboobsParticipant *out_participant);
+
 /*
  * Mutations validate input, reserve index memory, then perform one append via
  * Transaction. IDs and records become visible only after successful commit.

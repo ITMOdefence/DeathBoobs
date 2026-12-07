@@ -3,7 +3,7 @@
 
 #include <deathboobs/database.h>
 #include "bytes.h"
-#include "page_codec.h"
+#include "versioned_record.h"
 
 #define DB_RECORD_KIND_OPERATION_RESULT ((u16)1)
 #define DB_OPERATION_RECORD_VERSION ((u16)1)
@@ -46,12 +46,13 @@ static inline ErrorCode encode_operation_record(
 
 static inline ErrorCode decode_operation_record(const DeathboobsPage *page,
     DeathboobsOperationResult *record) {
-    if (page->payload_size < 4 || get_u16_le(page->payload) == 0 ||
-        get_u16_le(page->payload + 2) == 0) {
-        return CORE_INVALID_ARGUMENT;
+    u16 record_kind, version;
+    ErrorCode error = decode_versioned_record_header(page, &record_kind, &version);
+    if (error != CORE_OK) {
+        return error;
     }
-    if (get_u16_le(page->payload) != DB_RECORD_KIND_OPERATION_RESULT ||
-        get_u16_le(page->payload + 2) != DB_OPERATION_RECORD_VERSION) {
+    if (record_kind != DB_RECORD_KIND_OPERATION_RESULT ||
+        version != DB_OPERATION_RECORD_VERSION) {
         return CORE_UNSUPPORTED;
     }
     if (page->payload_size < DB_OPERATION_RESPONSE_OFFSET) {

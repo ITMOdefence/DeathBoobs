@@ -11,9 +11,10 @@
 typedef u64 DeathboobsSessionId;
 typedef u64 DeathboobsDetectionId;
 typedef u64 DeathboobsTargetId;
+typedef u64 DeathboobsParticipantId;
 typedef u64 DeathboobsTimestamp;
 
-/* All three ID types use this range. Zero is invalid, not an absence marker. */
+/* IDs use this range. Zero is invalid, not an absence marker. */
 #define DEATHBOOBS_ID_MIN ((u64)1)
 #define DEATHBOOBS_ID_MAX ((u64)0xffffffffffffffffULL)
 
@@ -50,6 +51,18 @@ typedef u64 DeathboobsTimestamp;
 /* Owned, opaque bytes referencing an external frame; no NUL terminator. */
 #define DEATHBOOBS_FRAME_REFERENCE_MIN_BYTES ((u16)1)
 #define DEATHBOOBS_FRAME_REFERENCE_MAX_BYTES ((u16)256)
+
+#define DEATHBOOBS_PARTICIPANT_STABLE_ID_MAX_BYTES ((u16)256)
+#define DEATHBOOBS_PARTICIPANT_NAME_MAX_BYTES ((u16)128)
+
+/* Nonempty byte strings without embedded NUL. Each buffer ends in NUL. */
+typedef struct DeathboobsParticipant {
+    DeathboobsParticipantId id;
+    u16 stable_id_size;
+    u16 display_name_size;
+    char stable_id[DEATHBOOBS_PARTICIPANT_STABLE_ID_MAX_BYTES + 1];
+    char display_name[DEATHBOOBS_PARTICIPANT_NAME_MAX_BYTES + 1];
+} DeathboobsParticipant;
 
 /* The codec writes the documented one-byte value, never a native C enum. */
 typedef enum DeathboobsSessionStatus {
