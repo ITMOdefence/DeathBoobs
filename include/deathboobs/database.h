@@ -43,6 +43,35 @@ typedef struct DeathboobsOperationResult {
     u8 response[DEATHBOOBS_OPERATION_RESPONSE_MAX_BYTES];
 } DeathboobsOperationResult;
 
+typedef enum DeathboobsGroupOperationKind {
+    DEATHBOOBS_OPERATION_CREATE_GROUP = 1,
+    DEATHBOOBS_OPERATION_UPDATE_GROUP = 2,
+    DEATHBOOBS_OPERATION_CLOSE_GROUP = 3
+} DeathboobsGroupOperationKind;
+
+typedef struct DeathboobsGroupCommand {
+    u64 operation_id;
+    u8 fingerprint[DEATHBOOBS_OPERATION_FINGERPRINT_SIZE];
+} DeathboobsGroupCommand;
+
+typedef struct DeathboobsGroupCreateInput {
+    String owner_stable_id; /* Verified by the backend. */
+    String owner_display_name;
+    String name;
+    DeathboobsTimestamp created_at;
+    DeathboobsMapSettings map;
+} DeathboobsGroupCreateInput;
+
+typedef struct DeathboobsGroupUpdateInput {
+    DeathboobsGroupId group_id;
+    DeathboobsParticipantId author_id;
+    u64 expected_state_version;
+    const String *name; /* NULL keeps the current value. */
+    const DeathboobsMapSettings *map; /* NULL keeps the current value. */
+} DeathboobsGroupUpdateInput;
+
+typedef ErrorCode (*DeathboobsGroupVisitor)(const DeathboobsGroup *group, void *context);
+
 /* Creation input: Database assigns id; all other rules match Detection. */
 typedef struct DeathboobsDetectionInput {
     DeathboobsSessionId session_id;
@@ -117,6 +146,31 @@ ErrorCode deathboobs_database_get_participant(DeathboobsDatabase *database,
     DeathboobsParticipantId id, DeathboobsParticipant *out_participant);
 ErrorCode deathboobs_database_find_participant(DeathboobsDatabase *database,
     const String *stable_id, DeathboobsParticipant *out_participant);
+
+/* Exact retries return the original snapshot. A stale version or a reused
+ * operation key with another fingerprint returns CORE_ALREADY_EXISTS.
+ * The owner can update or close an open group. Its physical frame is fixed.
+ */
+ErrorCode deathboobs_database_create_group(DeathboobsDatabase *database,
+    const DeathboobsGroupCreateInput *input, const DeathboobsGroupCommand *command,
+    DeathboobsGroup *out_group, DeathboobsWriteResult *result);
+ErrorCode deathboobs_database_update_group(DeathboobsDatabase *database,
+    const DeathboobsGroupUpdateInput *input, const DeathboobsGroupCommand *command,
+    DeathboobsGroup *out_group, DeathboobsWriteResult *result);
+ErrorCode deathboobs_database_close_group(DeathboobsDatabase *database,
+    DeathboobsGroupId group_id, DeathboobsParticipantId author_id,
+    DeathboobsTimestamp closed_at, const DeathboobsGroupCommand *command,
+    DeathboobsGroup *out_group, DeathboobsWriteResult *result);
+ErrorCode deathboobs_database_get_group(DeathboobsDatabase *database,
+    DeathboobsGroupId id, DeathboobsGroup *out_group);
+ErrorCode deathboobs_database_get_map_settings(DeathboobsDatabase *database,
+    DeathboobsGroupId id, DeathboobsMapSettings *out_map,
+    u64 *out_state_version, u64 *out_map_state_version);
+/* Visits all groups in ascending ID order. The snapshot is borrowed.
+ * Callbacks may look up records; mutations, close and nested visits are blocked.
+ */
+ErrorCode deathboobs_database_visit_groups(DeathboobsDatabase *database,
+    DeathboobsGroupVisitor visitor, void *context);
 
 /*
  * Mutations validate input, reserve index memory, then perform one append via

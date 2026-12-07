@@ -12,6 +12,7 @@ typedef u64 DeathboobsSessionId;
 typedef u64 DeathboobsDetectionId;
 typedef u64 DeathboobsTargetId;
 typedef u64 DeathboobsParticipantId;
+typedef u64 DeathboobsGroupId;
 typedef u64 DeathboobsTimestamp;
 
 /* IDs use this range. Zero is invalid, not an absence marker. */
@@ -83,6 +84,41 @@ typedef struct DeathboobsGameSession {
     DeathboobsTimestamp finished_at;
     DeathboobsSessionStatus status;
 } DeathboobsGameSession;
+
+#define DEATHBOOBS_GROUP_NAME_MAX_BYTES ((u16)128)
+#define DEATHBOOBS_MAP_SCALE_ONE ((u32)1000000)
+
+typedef struct DeathboobsMapSettings {
+    u64 map_id;
+    u64 map_version;
+    u64 coordinate_system_id;
+    /* Physical origin and map anchor/bounds are in millimetres. */
+    i32 origin_east;
+    i32 origin_north;
+    i32 anchor_x;
+    i32 anchor_y;
+    i32 min_x;
+    i32 min_y;
+    i32 max_x;
+    i32 max_y;
+    u32 scale_ppm;
+    u32 orientation; /* Clockwise hundredths of a degree, [0, 36000). */
+} DeathboobsMapSettings;
+
+typedef struct DeathboobsGroup {
+    DeathboobsGroupId id;
+    DeathboobsParticipantId owner_id;
+    DeathboobsTimestamp owner_joined_at;
+    DeathboobsTimestamp created_at;
+    DeathboobsTimestamp closed_at;
+    bool closed;
+    u64 state_version;
+    u64 map_state_version;
+    DeathboobsGameSession session;
+    DeathboobsMapSettings map;
+    u16 name_size;
+    char name[DEATHBOOBS_GROUP_NAME_MAX_BYTES + 1];
+} DeathboobsGroup;
 
 /*
  * An immutable detection in an existing active session. Database validates

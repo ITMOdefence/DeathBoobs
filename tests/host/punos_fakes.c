@@ -10,7 +10,7 @@ extern void *malloc(usize size);
 extern void free(void *pointer);
 
 #define FAKE_FILE_COUNT ((usize)12)
-#define FAKE_FILE_CAPACITY ((usize)(DEATHBOOBS_PAGE_SIZE * 4))
+#define FAKE_FILE_CAPACITY ((usize)(DEATHBOOBS_PAGE_SIZE * 16))
 #define FAKE_PATH_CAPACITY ((usize)128)
 #define FAKE_READ_CHUNK ((usize)137)
 

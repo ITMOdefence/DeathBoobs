@@ -4,12 +4,14 @@
 #include <sys/memory.h>
 #include "../internal/bytes.h"
 #include "../internal/database_write.h"
+#include "../internal/group_record.h"
 #include "../internal/operation_record.h"
 #include "../internal/participant_record.h"
 
 typedef struct SessionEntry {
     DeathboobsGameSession record;
     DeathboobsPageId page_id;
+    DeathboobsGroupId group_id;
     bool has_detections;
     DeathboobsTimestamp latest_detection;
 } SessionEntry;
@@ -37,6 +39,11 @@ typedef struct ParticipantIdentityEntry {
     char data[DEATHBOOBS_PARTICIPANT_STABLE_ID_MAX_BYTES];
 } ParticipantIdentityEntry;
 
+typedef struct GroupEntry {
+    DeathboobsGroupId id;
+    DeathboobsPageId page_id;
+} GroupEntry;
+
 typedef struct Index {
     MemoryBlock memory;
     usize capacity;
@@ -59,14 +66,17 @@ struct DeathboobsDatabase {
     Index operations;
     Index participants;
     Index participant_identities;
+    Index groups;
     usize session_count;
     usize detection_count;
     usize operation_count;
     usize participant_count;
+    usize group_count;
     u64 page_count;
     u64 max_session_id;
     u64 max_detection_id;
     DeathboobsParticipantId max_participant_id;
+    DeathboobsGroupId max_group_id;
     bool visiting;
     bool poisoned;
     bool closing;
@@ -322,7 +332,8 @@ static ErrorCode replay_session(DeathboobsDatabase *database,
         return CORE_OK;
     }
     SessionEntry *existing = &sessions(database)[position];
-    if (existing->record.status != DEATHBOOBS_SESSION_STATUS_ACTIVE ||
+    if (existing->group_id != 0 ||
+        existing->record.status != DEATHBOOBS_SESSION_STATUS_ACTIVE ||
         record->status != DEATHBOOBS_SESSION_STATUS_FINISHED ||
         existing->record.started_at != record->started_at ||
         (existing->has_detections &&
@@ -339,6 +350,7 @@ static ErrorCode replay_detection(DeathboobsDatabase *database,
     usize session_index;
     usize detection_index;
     if (!find_session(database, record->session_id, &session_index) ||
+        sessions(database)[session_index].group_id != 0 ||
         sessions(database)[session_index].record.status !=
             DEATHBOOBS_SESSION_STATUS_ACTIVE ||
         record->timestamp < sessions(database)[session_index].record.started_at ||
@@ -528,6 +540,132 @@ static ErrorCode replay_participant(DeathboobsDatabase *database,
     return error;
 }
 
+static GroupEntry *groups(DeathboobsDatabase *database) {
+    return (GroupEntry *)database->groups.memory.data;
+}
+
+static bool find_group(DeathboobsDatabase *database, DeathboobsGroupId id, usize *position) {
+    const GroupEntry *entries = groups(database);
+    usize low = 0;
+    usize high = database->group_count;
+    while (low < high) {
+        usize middle = low + (high - low) / 2;
+        if (entries[middle].id < id) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    *position = low;
+    return low < database->group_count && entries[low].id == id;
+}
+
+static ErrorCode load_group(DeathboobsDatabase *database, const GroupEntry *entry,
+                            DeathboobsGroup *group) {
+    DeathboobsPage page;
+    ErrorCode error = deathboobs_storage_page_read(database->storage, entry->page_id, &page);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (page_shape(&page, entry->page_id) != CORE_OK ||
+        page.type != DEATHBOOBS_PAGE_TYPE_VERSIONED_RECORD) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    error = decode_group_record(page.payload, page.payload_size, group);
+    if (error != CORE_OK) {
+        return error;
+    }
+    return group->id == entry->id ? CORE_OK : CORE_INVALID_ARGUMENT;
+}
+
+static ErrorCode reserve_group(DeathboobsDatabase *database) {
+    if (database->group_count == USIZE_MAX) {
+        return CORE_OVERFLOW;
+    }
+    ErrorCode error = reserve_session(database);
+    if (error != CORE_OK) {
+        return error;
+    }
+    return reserve(&database->groups, database->group_count + 1, sizeof(GroupEntry));
+}
+
+static void publish_group(DeathboobsDatabase *database, const DeathboobsGroup *group,
+    usize group_position, usize session_position, bool creating, DeathboobsPageId page_id) {
+    GroupEntry *entries = groups(database);
+    if (creating) {
+        for (usize i = database->group_count; i > group_position; --i) {
+            entries[i] = entries[i - 1];
+        }
+        ++database->group_count;
+        if (group->id > database->max_group_id) {
+            database->max_group_id = group->id;
+        }
+        insert_session(database, &group->session, page_id);
+    }
+    entries[group_position] = (GroupEntry){group->id, page_id};
+    SessionEntry *session = &sessions(database)[session_position];
+    session->group_id = group->id;
+    session->page_id = page_id;
+    deathboobs_bytes_copy(&session->record, &group->session, sizeof(session->record));
+}
+
+static bool same_group_name(const DeathboobsGroup *group, const char *name, usize size) {
+    if (group->name_size != size) {
+        return false;
+    }
+    for (usize i = 0; i < size; ++i) {
+        if (group->name[i] != name[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static ErrorCode replay_group(DeathboobsDatabase *database, const DeathboobsPage *page) {
+    DeathboobsGroup group;
+    ErrorCode error = decode_group_record(page->payload, page->payload_size, &group);
+    if (error != CORE_OK) {
+        return error;
+    }
+    usize group_position, session_position, owner_position;
+    bool creating = !find_group(database, group.id, &group_position);
+    bool session_exists = find_session(database, group.session.id, &session_position);
+    if (creating) {
+        if (session_exists || group.closed || group.state_version != 1 ||
+            group.map_state_version != 1 ||
+            !find_participant_id(database, group.owner_id, &owner_position)) {
+            return CORE_INVALID_ARGUMENT;
+        }
+        error = reserve_group(database);
+        if (error != CORE_OK) {
+            return error;
+        }
+    } else {
+        DeathboobsGroup previous;
+        error = load_group(database, &groups(database)[group_position], &previous);
+        if (error != CORE_OK) {
+            return error;
+        }
+        if (!session_exists || sessions(database)[session_position].group_id != group.id ||
+            previous.closed || previous.owner_id != group.owner_id ||
+            previous.created_at != group.created_at ||
+            !same_physical_frame(&previous.map, &group.map) ||
+            group.state_version - 1 != previous.state_version ||
+            (group.closed && sessions(database)[session_position].has_detections &&
+             group.closed_at < sessions(database)[session_position].latest_detection)) {
+            return CORE_INVALID_ARGUMENT;
+        }
+        bool map_changed = !same_group_map(&previous.map, &group.map);
+        bool name_changed = !same_group_name(&previous, group.name, group.name_size);
+        if (group.map_state_version - map_changed != previous.map_state_version ||
+            (group.closed ? map_changed || name_changed : !map_changed && !name_changed)) {
+            return CORE_INVALID_ARGUMENT;
+        }
+    }
+    publish_group(database, &group, group_position, session_position, creating, page->id);
+    return CORE_OK;
+}
+
 static ErrorCode replay_versioned_record(DeathboobsDatabase *database,
                                          const DeathboobsPage *page) {
     u16 kind, version;
@@ -540,6 +678,8 @@ static ErrorCode replay_versioned_record(DeathboobsDatabase *database,
         return replay_operation_result(database, page);
     case DB_RECORD_KIND_PARTICIPANT:
         return replay_participant(database, page);
+    case DB_RECORD_KIND_GROUP:
+        return replay_group(database, page);
     default:
         return CORE_UNSUPPORTED;
     }
@@ -658,7 +798,7 @@ ErrorCode deathboobs_database_close(DeathboobsDatabase **out_database) {
             return close_error;
         }
     }
-    Index *indexes[7];
+    Index *indexes[8];
     indexes[0] = &database->sessions;
     indexes[1] = &database->detections;
     indexes[2] = &database->session_history;
@@ -666,6 +806,7 @@ ErrorCode deathboobs_database_close(DeathboobsDatabase **out_database) {
     indexes[4] = &database->operations;
     indexes[5] = &database->participants;
     indexes[6] = &database->participant_identities;
+    indexes[7] = &database->groups;
     for (usize i = 0; i < sizeof(indexes) / sizeof(indexes[0]); ++i) {
         ErrorCode error = memory_free(&indexes[i]->memory);
         if (error != CORE_OK) {
@@ -920,7 +1061,7 @@ ErrorCode deathboobs_database_find_participant(DeathboobsDatabase *database,
         return error;
     }
     if (stable_id == NULL || out_participant == NULL ||
-        !participant_text_valid(stable_id->data, stable_id->length,
+        !record_text_valid(stable_id->data, stable_id->length,
                                 DEATHBOOBS_PARTICIPANT_STABLE_ID_MAX_BYTES)) {
         return CORE_INVALID_ARGUMENT;
     }
@@ -934,6 +1075,16 @@ ErrorCode deathboobs_database_find_participant(DeathboobsDatabase *database,
                             out_participant);
 }
 
+static void initialize_participant(DeathboobsParticipant *participant, DeathboobsParticipantId id,
+    const String *stable_id, const String *display_name) {
+    deathboobs_bytes_zero(participant, sizeof(*participant));
+    participant->id = id;
+    participant->stable_id_size = (u16)stable_id->length;
+    participant->display_name_size = (u16)display_name->length;
+    deathboobs_bytes_copy(participant->stable_id, stable_id->data, stable_id->length);
+    deathboobs_bytes_copy(participant->display_name, display_name->data, display_name->length);
+}
+
 ErrorCode deathboobs_database_register_participant(DeathboobsDatabase *database,
     const String *stable_id, const String *display_name,
     DeathboobsParticipant *out_participant, DeathboobsWriteResult *result) {
@@ -942,9 +1093,9 @@ ErrorCode deathboobs_database_register_participant(DeathboobsDatabase *database,
         return error;
     }
     if (stable_id == NULL || display_name == NULL || out_participant == NULL ||
-        !participant_text_valid(stable_id->data, stable_id->length,
+        !record_text_valid(stable_id->data, stable_id->length,
                                 DEATHBOOBS_PARTICIPANT_STABLE_ID_MAX_BYTES) ||
-        !participant_text_valid(display_name->data, display_name->length,
+        !record_text_valid(display_name->data, display_name->length,
                                 DEATHBOOBS_PARTICIPANT_NAME_MAX_BYTES)) {
         return CORE_INVALID_ARGUMENT;
     }
@@ -962,12 +1113,7 @@ ErrorCode deathboobs_database_register_participant(DeathboobsDatabase *database,
     }
 
     DeathboobsParticipant participant;
-    deathboobs_bytes_zero(&participant, sizeof(participant));
-    participant.id = database->max_participant_id + 1;
-    participant.stable_id_size = (u16)stable_id->length;
-    participant.display_name_size = (u16)display_name->length;
-    deathboobs_bytes_copy(participant.stable_id, stable_id->data, stable_id->length);
-    deathboobs_bytes_copy(participant.display_name, display_name->data, display_name->length);
+    initialize_participant(&participant, database->max_participant_id + 1, stable_id, display_name);
     DeathboobsPage page;
     error = encode_participant_record(&participant, &page);
     if (error != CORE_OK) {
@@ -991,6 +1137,328 @@ static ErrorCode append_record(DeathboobsDatabase *database,
     const DeathboobsPage *page, DeathboobsPageId *out_page_id) {
     DeathboobsWriteResult result;
     return deathboobs_database_append_pages(database, page, 1, out_page_id, &result);
+}
+
+static ErrorCode replay_group_command(DeathboobsDatabase *database, DeathboobsGroupId group_id,
+    DeathboobsParticipantId author_id, const DeathboobsGroupCommand *command, u16 kind,
+    DeathboobsOperationRequest *request, DeathboobsGroup *out_group, DeathboobsWriteResult *result) {
+    if (author_id == 0 || command == NULL || command->operation_id == 0 || out_group == NULL) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    request->key = (DeathboobsOperationKey){author_id, group_id, command->operation_id};
+    request->kind = kind;
+    deathboobs_bytes_copy(request->fingerprint, command->fingerprint, sizeof(request->fingerprint));
+    DeathboobsOperationResult saved;
+    ErrorCode error = deathboobs_database_replay_operation(database, request, &saved);
+    if (error != CORE_OK) {
+        return error;
+    }
+    result->outcome = DEATHBOOBS_WRITE_SAVED;
+    DeathboobsGroup group;
+    error = decode_group_record(saved.response, saved.response_size, &group);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (group.owner_id != author_id || (group_id != 0 && group.id != group_id) ||
+        group.state_version != saved.state_version || group.map_state_version != saved.map_version) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    deathboobs_bytes_copy(out_group, &group, sizeof(group));
+    return CORE_OK;
+}
+
+static void set_group_name(DeathboobsGroup *group, const String *name) {
+    group->name_size = (u16)name->length;
+    deathboobs_bytes_zero(group->name, sizeof(group->name));
+    deathboobs_bytes_copy(group->name, name->data, name->length);
+}
+
+/* pages has room for the group snapshot after the optional participant page. */
+static ErrorCode save_group_command(DeathboobsDatabase *database, DeathboobsPage *pages,
+    usize preceding, bool changed, const DeathboobsGroup *group,
+    const DeathboobsOperationRequest *request, DeathboobsPageId *first,
+    DeathboobsWriteResult *result) {
+    DeathboobsPage *snapshot = &pages[preceding];
+    ErrorCode error = encode_group_record(group, snapshot);
+    if (error != CORE_OK) {
+        return error;
+    }
+    DeathboobsOperationResult operation;
+    deathboobs_bytes_copy(&operation.request, request, sizeof(*request));
+    operation.state_version = group->state_version;
+    operation.map_version = group->map_state_version;
+    operation.response_size = (u16)snapshot->payload_size;
+    deathboobs_bytes_copy(operation.response, snapshot->payload, operation.response_size);
+    return deathboobs_database_append_operation(database, pages, preceding + changed,
+                                                &operation, first, result);
+}
+
+ErrorCode deathboobs_database_create_group(DeathboobsDatabase *database,
+    const DeathboobsGroupCreateInput *input, const DeathboobsGroupCommand *command,
+    DeathboobsGroup *out_group, DeathboobsWriteResult *result) {
+    ErrorCode error = prepare_write(database, result);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (input == NULL || !record_text_valid(input->owner_stable_id.data,
+        input->owner_stable_id.length, DEATHBOOBS_PARTICIPANT_STABLE_ID_MAX_BYTES)) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    usize owner_position;
+    bool owner_exists = find_participant_identity(database, input->owner_stable_id.data,
+                                                  input->owner_stable_id.length, &owner_position);
+    const ParticipantIdentityEntry *owners =
+        (const ParticipantIdentityEntry *)database->participant_identities.memory.data;
+    if (!owner_exists && database->max_participant_id == DEATHBOOBS_ID_MAX) {
+        return CORE_OVERFLOW;
+    }
+    DeathboobsParticipantId owner_id = owner_exists ? owners[owner_position].reference.id
+                                                   : database->max_participant_id + 1;
+    DeathboobsOperationRequest request;
+    error = replay_group_command(database, 0, owner_id, command,
+        DEATHBOOBS_OPERATION_CREATE_GROUP, &request, out_group, result);
+    if (error != CORE_NOT_FOUND) {
+        return error;
+    }
+    if (!record_text_valid(input->name.data, input->name.length, DEATHBOOBS_GROUP_NAME_MAX_BYTES) ||
+        !map_settings_valid(&input->map) ||
+        (!owner_exists && !record_text_valid(input->owner_display_name.data,
+            input->owner_display_name.length, DEATHBOOBS_PARTICIPANT_NAME_MAX_BYTES))) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    if (database->max_group_id == DEATHBOOBS_ID_MAX || database->max_session_id == DEATHBOOBS_ID_MAX) {
+        return CORE_OVERFLOW;
+    }
+    error = reserve_group(database);
+    if (error != CORE_OK) {
+        return error;
+    }
+
+    DeathboobsPage pages[2];
+    DeathboobsParticipant owner;
+    if (!owner_exists) {
+        initialize_participant(&owner, owner_id, &input->owner_stable_id, &input->owner_display_name);
+        error = encode_participant_record(&owner, &pages[0]);
+        if (error != CORE_OK) {
+            return error;
+        }
+        error = reserve_participant(database);
+        if (error != CORE_OK) {
+            return error;
+        }
+    }
+    DeathboobsGroup group;
+    deathboobs_bytes_zero(&group, sizeof(group));
+    group.id = database->max_group_id + 1;
+    group.owner_id = owner_id;
+    group.owner_joined_at = input->created_at;
+    group.created_at = input->created_at;
+    group.state_version = 1;
+    group.map_state_version = 1;
+    group.session.id = database->max_session_id + 1;
+    group.session.started_at = input->created_at;
+    group.session.status = DEATHBOOBS_SESSION_STATUS_ACTIVE;
+    deathboobs_bytes_copy(&group.map, &input->map, sizeof(group.map));
+    set_group_name(&group, &input->name);
+
+    DeathboobsPageId first;
+    error = save_group_command(database, pages, !owner_exists, true, &group, &request, &first, result);
+    if (error == CORE_OK) {
+        if (!owner_exists) {
+            insert_participant(database, database->participant_count, owner_position, &owner, first);
+        }
+        publish_group(database, &group, database->group_count, database->session_count,
+                      true, first + !owner_exists);
+        deathboobs_bytes_copy(out_group, &group, sizeof(group));
+    }
+    return error;
+}
+
+static ErrorCode load_owned_group(DeathboobsDatabase *database, DeathboobsGroupId group_id,
+    DeathboobsParticipantId author_id, DeathboobsGroup *group, usize *position,
+    usize *session_position) {
+    if (!find_group(database, group_id, position)) {
+        return CORE_NOT_FOUND;
+    }
+    ErrorCode error = load_group(database, &groups(database)[*position], group);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (group->owner_id != author_id) {
+        return CORE_PERMISSION_DENIED;
+    }
+    if (group->closed || !find_session(database, group->session.id, session_position) ||
+        sessions(database)[*session_position].group_id != group_id) {
+        return CORE_INVALID_STATE;
+    }
+    return CORE_OK;
+}
+
+static ErrorCode save_group_change(DeathboobsDatabase *database, const DeathboobsGroup *group,
+    const DeathboobsOperationRequest *request, usize position, usize session_position,
+    bool changed, DeathboobsGroup *out_group, DeathboobsWriteResult *result) {
+    DeathboobsPage page;
+    DeathboobsPageId first;
+    ErrorCode error = save_group_command(database, &page, 0, changed, group, request, &first, result);
+    if (error == CORE_OK) {
+        if (changed) {
+            publish_group(database, group, position, session_position, false, first);
+        }
+        deathboobs_bytes_copy(out_group, group, sizeof(*group));
+    }
+    return error;
+}
+
+ErrorCode deathboobs_database_update_group(DeathboobsDatabase *database,
+    const DeathboobsGroupUpdateInput *input, const DeathboobsGroupCommand *command,
+    DeathboobsGroup *out_group, DeathboobsWriteResult *result) {
+    ErrorCode error = prepare_write(database, result);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (input == NULL || input->group_id == 0) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    DeathboobsOperationRequest request;
+    error = replay_group_command(database, input->group_id, input->author_id, command,
+        DEATHBOOBS_OPERATION_UPDATE_GROUP, &request, out_group, result);
+    if (error != CORE_NOT_FOUND) {
+        return error;
+    }
+    DeathboobsGroup group;
+    usize position, session_position;
+    error = load_owned_group(database, input->group_id, input->author_id, &group, &position,
+                            &session_position);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (input->expected_state_version != group.state_version) {
+        return CORE_ALREADY_EXISTS;
+    }
+    if ((input->name && !record_text_valid(input->name->data, input->name->length,
+                                               DEATHBOOBS_GROUP_NAME_MAX_BYTES)) ||
+        (input->map && (!map_settings_valid(input->map) ||
+                        !same_physical_frame(input->map, &group.map)))) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    bool name_changed = input->name && !same_group_name(&group, input->name->data, input->name->length);
+    bool map_changed = input->map && !same_group_map(&group.map, input->map);
+    bool changed = name_changed || map_changed;
+    if (changed && group.state_version == DEATHBOOBS_ID_MAX) {
+        return CORE_OVERFLOW;
+    }
+    if (name_changed) {
+        set_group_name(&group, input->name);
+    }
+    if (map_changed) {
+        deathboobs_bytes_copy(&group.map, input->map, sizeof(group.map));
+        ++group.map_state_version;
+    }
+    group.state_version += changed;
+    return save_group_change(database, &group, &request, position, session_position,
+                             changed, out_group, result);
+}
+
+ErrorCode deathboobs_database_close_group(DeathboobsDatabase *database,
+    DeathboobsGroupId group_id, DeathboobsParticipantId author_id, DeathboobsTimestamp closed_at,
+    const DeathboobsGroupCommand *command, DeathboobsGroup *out_group, DeathboobsWriteResult *result) {
+    ErrorCode error = prepare_write(database, result);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (group_id == 0) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    DeathboobsOperationRequest request;
+    error = replay_group_command(database, group_id, author_id, command,
+        DEATHBOOBS_OPERATION_CLOSE_GROUP, &request, out_group, result);
+    if (error != CORE_NOT_FOUND) {
+        return error;
+    }
+    DeathboobsGroup group;
+    usize position, session_position;
+    error = load_owned_group(database, group_id, author_id, &group, &position, &session_position);
+    if (error != CORE_OK) {
+        return error;
+    }
+    const SessionEntry *session = &sessions(database)[session_position];
+    if (closed_at < session->record.started_at ||
+        (session->has_detections && closed_at < session->latest_detection)) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    if (group.state_version == DEATHBOOBS_ID_MAX) {
+        return CORE_OVERFLOW;
+    }
+    group.closed = true;
+    group.closed_at = closed_at;
+    group.session.has_finished_at = true;
+    group.session.finished_at = closed_at;
+    group.session.status = DEATHBOOBS_SESSION_STATUS_FINISHED;
+    ++group.state_version;
+    return save_group_change(database, &group, &request, position, session_position,
+                             true, out_group, result);
+}
+
+ErrorCode deathboobs_database_get_group(DeathboobsDatabase *database,
+    DeathboobsGroupId id, DeathboobsGroup *out_group) {
+    ErrorCode error = ready(database, false);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (id == 0 || out_group == NULL) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    usize position;
+    if (!find_group(database, id, &position)) {
+        return CORE_NOT_FOUND;
+    }
+    DeathboobsGroup group;
+    error = load_group(database, &groups(database)[position], &group);
+    if (error == CORE_OK) {
+        deathboobs_bytes_copy(out_group, &group, sizeof(group));
+    }
+    return error;
+}
+
+ErrorCode deathboobs_database_get_map_settings(DeathboobsDatabase *database,
+    DeathboobsGroupId id, DeathboobsMapSettings *out_map,
+    u64 *out_state_version, u64 *out_map_state_version) {
+    if (out_map == NULL || out_state_version == NULL || out_map_state_version == NULL) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    DeathboobsGroup group;
+    ErrorCode error = deathboobs_database_get_group(database, id, &group);
+    if (error == CORE_OK) {
+        deathboobs_bytes_copy(out_map, &group.map, sizeof(group.map));
+        *out_state_version = group.state_version;
+        *out_map_state_version = group.map_state_version;
+    }
+    return error;
+}
+
+ErrorCode deathboobs_database_visit_groups(DeathboobsDatabase *database,
+    DeathboobsGroupVisitor visitor, void *context) {
+    ErrorCode error = ready(database, true);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (visitor == NULL) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    database->visiting = true;
+    for (usize i = 0; i < database->group_count; ++i) {
+        DeathboobsGroup group;
+        error = load_group(database, &groups(database)[i], &group);
+        if (error != CORE_OK) {
+            break;
+        }
+        error = visitor(&group, context);
+        if (error != CORE_OK) {
+            break;
+        }
+    }
+    database->visiting = false;
+    return error;
 }
 
 ErrorCode deathboobs_database_start_session(DeathboobsDatabase *database,
@@ -1048,7 +1516,7 @@ ErrorCode deathboobs_database_finish_session(DeathboobsDatabase *database,
         return CORE_NOT_FOUND;
     }
     SessionEntry *entry = &sessions(database)[position];
-    if (entry->record.status != DEATHBOOBS_SESSION_STATUS_ACTIVE) {
+    if (entry->group_id != 0 || entry->record.status != DEATHBOOBS_SESSION_STATUS_ACTIVE) {
         return CORE_INVALID_STATE;
     }
     if (finished_at < entry->record.started_at ||
@@ -1095,7 +1563,7 @@ ErrorCode deathboobs_database_save_detection(DeathboobsDatabase *database,
         return CORE_NOT_FOUND;
     }
     SessionEntry *session = &sessions(database)[session_index];
-    if (session->record.status != DEATHBOOBS_SESSION_STATUS_ACTIVE) {
+    if (session->group_id != 0 || session->record.status != DEATHBOOBS_SESSION_STATUS_ACTIVE) {
         return CORE_INVALID_STATE;
     }
     if (input->timestamp < session->record.started_at) {
@@ -1168,7 +1636,16 @@ ErrorCode deathboobs_database_get_session(DeathboobsDatabase *database,
     }
     SessionEntry *entry = &sessions(database)[position];
     DeathboobsGameSession record;
-    error = load_session(database, entry->page_id, &record);
+    if (entry->group_id != 0) {
+        GroupEntry reference = {entry->group_id, entry->page_id};
+        DeathboobsGroup group;
+        error = load_group(database, &reference, &group);
+        if (error == CORE_OK) {
+            deathboobs_bytes_copy(&record, &group.session, sizeof(record));
+        }
+    } else {
+        error = load_session(database, entry->page_id, &record);
+    }
     if (error != CORE_OK) {
         return error;
     }

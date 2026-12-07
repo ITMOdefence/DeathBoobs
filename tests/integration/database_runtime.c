@@ -257,6 +257,143 @@ static void check_duplicate_participant(bool duplicate_id)
     EXPECT(113, file_remove(&path) == CORE_OK && fake_no_resources());
 }
 
+static ErrorCode count_group(const DeathboobsGroup *group, void *context)
+{
+    usize *count = context;
+    ++*count;
+    return group->id == *count ? CORE_OK : CORE_INVALID_ARGUMENT;
+}
+
+static void check_group_lifecycle(void)
+{
+    DeathboobsDatabase *database = NULL;
+    DeathboobsWriteResult result;
+    DeathboobsGameSession session;
+    DeathboobsParticipant owner;
+    DeathboobsGroup group = {0};
+    DeathboobsGroupCreateInput create = {
+        .owner_stable_id = {"provider:owner", 14},
+        .owner_display_name = {"Owner", 5},
+        .name = {"First", 5},
+        .created_at = 1000,
+        .map = {.map_id = 4, .map_version = 1, .coordinate_system_id = 22,
+                .origin_east = -5000, .origin_north = 3000,
+                .min_x = -4000, .min_y = -4000, .max_x = 4000, .max_y = 4000,
+                .scale_ppm = DEATHBOOBS_MAP_SCALE_ONE},
+    };
+    const DeathboobsGroupCommand create_cmd = {.operation_id = 1, .fingerprint = {1}};
+    EXPECT(114, deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT(115, deathboobs_database_start_session(database, 900, &session) == CORE_OK);
+    fake_fail(FAKE_WRITE, TEST_DB, 2, CORE_TIMEOUT, 24);
+    EXPECT(116, deathboobs_database_create_group(database, &create, &create_cmd,
+                                                 &group, &result) == CORE_TIMEOUT);
+    EXPECT(117, result.outcome == DEATHBOOBS_WRITE_NOT_SAVED && result.database_usable);
+    EXPECT(118, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(119, deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT(120, deathboobs_database_find_participant(database, &create.owner_stable_id,
+                                                     &owner) == CORE_NOT_FOUND);
+    EXPECT(121, deathboobs_database_get_group(database, 1, &group) == CORE_NOT_FOUND);
+    EXPECT(122, deathboobs_database_get_session(database, 2, &session) == CORE_NOT_FOUND);
+    EXPECT(123, deathboobs_database_create_group(database, &create, &create_cmd,
+                                                 &group, &result) == CORE_OK);
+    EXPECT(124, group.id == 1 && group.session.id == 2 && group.owner_id == 1 &&
+                group.owner_joined_at == 1000 && group.state_version == 1 &&
+                group.map_state_version == 1 && !group.closed);
+    EXPECT(125, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(126, deathboobs_database_open(&path, &database) == CORE_OK);
+    usize count = 0;
+    EXPECT(127, deathboobs_database_visit_groups(database, count_group, &count) == CORE_OK &&
+                count == 1);
+    EXPECT(128, deathboobs_database_get_session(database, 2, &session) == CORE_OK &&
+                session.status == DEATHBOOBS_SESSION_STATUS_ACTIVE);
+    EXPECT(129, deathboobs_database_finish_session(database, 2, 2000) == CORE_INVALID_STATE);
+    DeathboobsDetectionInput detection = {.session_id = 2, .timestamp = 1200};
+    DeathboobsDetection ignored_detection;
+    EXPECT(130, deathboobs_database_save_detection(database, &detection,
+                                                   &ignored_detection) == CORE_INVALID_STATE);
+
+    const String renamed = {"Renamed", 7};
+    DeathboobsGroupUpdateInput update = {
+        .group_id = 1, .author_id = 1, .expected_state_version = 1, .name = &renamed,
+    };
+    const DeathboobsGroupCommand rename_cmd = {.operation_id = 2, .fingerprint = {2}};
+    const DeathboobsGroupCommand map_cmd = {.operation_id = 3, .fingerprint = {3}};
+    EXPECT(131, deathboobs_database_update_group(database, &update, &rename_cmd,
+                                                 &group, &result) == CORE_OK);
+    EXPECT(132, group.state_version == 2 && group.map_state_version == 1);
+    DeathboobsMapSettings new_map = create.map;
+    new_map.orientation = 9000;
+    update.name = NULL;
+    update.map = &new_map;
+    EXPECT(133, deathboobs_database_update_group(database, &update, &map_cmd,
+                                                 &group, &result) == CORE_ALREADY_EXISTS);
+    update.expected_state_version = 2;
+    ++new_map.origin_east;
+    EXPECT(134, deathboobs_database_update_group(database, &update, &map_cmd,
+                                                 &group, &result) == CORE_INVALID_ARGUMENT);
+    --new_map.origin_east;
+    EXPECT(135, deathboobs_database_update_group(database, &update, &map_cmd,
+                                                 &group, &result) == CORE_OK);
+    EXPECT(136, group.state_version == 3 && group.map_state_version == 2);
+    const DeathboobsGroupCommand no_change_cmd = {.operation_id = 4, .fingerprint = {4}};
+    update.expected_state_version = 3;
+    EXPECT(137, deathboobs_database_update_group(database, &update, &no_change_cmd,
+                                                 &group, &result) == CORE_OK);
+    EXPECT(138, group.state_version == 3 && group.map_state_version == 2);
+
+    const DeathboobsGroupCommand close_cmd = {.operation_id = 5, .fingerprint = {5}};
+    EXPECT(139, deathboobs_database_close_group(database, 1, 2, 2000, &close_cmd,
+                                                &group, &result) == CORE_PERMISSION_DENIED);
+    EXPECT(140, deathboobs_database_close_group(database, 1, 1, 999, &close_cmd,
+                                                &group, &result) == CORE_INVALID_ARGUMENT);
+    fake_fail(FAKE_WRITE, TEST_DB, 2, CORE_TIMEOUT, 24);
+    EXPECT(141, deathboobs_database_close_group(database, 1, 1, 2000, &close_cmd,
+                                                &group, &result) == CORE_TIMEOUT);
+    EXPECT(142, result.outcome == DEATHBOOBS_WRITE_NOT_SAVED && result.database_usable);
+    EXPECT(143, deathboobs_database_get_group(database, 1, &group) == CORE_OK && !group.closed);
+    EXPECT(144, deathboobs_database_get_session(database, 2, &session) == CORE_OK &&
+                session.status == DEATHBOOBS_SESSION_STATUS_ACTIVE);
+    EXPECT(145, deathboobs_database_close_group(database, 1, 1, 2000, &close_cmd,
+                                                &group, &result) == CORE_OK);
+    EXPECT(146, group.closed && group.state_version == 4 && group.map_state_version == 2);
+    EXPECT(147, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(148, deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT(149, deathboobs_database_get_group(database, 1, &group) == CORE_OK &&
+                group.closed && group.name_size == 7 && group.closed_at == 2000);
+    EXPECT(150, deathboobs_database_get_session(database, 2, &session) == CORE_OK &&
+                session.status == DEATHBOOBS_SESSION_STATUS_FINISHED && session.finished_at == 2000);
+    DeathboobsMapSettings settings;
+    u64 state_version, map_version;
+    EXPECT(151, deathboobs_database_get_map_settings(database, 1, &settings,
+                                        &state_version, &map_version) == CORE_OK);
+    EXPECT(152, state_version == 4 && map_version == 2 && settings.orientation == 9000 &&
+                settings.origin_east == -5000);
+    EXPECT(153, deathboobs_database_create_group(database, &create, &create_cmd,
+                                                 &group, &result) == CORE_OK);
+    EXPECT(154, group.id == 1 && !group.closed && group.state_version == 1);
+    EXPECT(155, deathboobs_database_close_group(database, 1, 1, 2000, &close_cmd,
+                                                &group, &result) == CORE_OK);
+    EXPECT(156, group.closed && group.state_version == 4 && result.outcome == DEATHBOOBS_WRITE_SAVED);
+    update.expected_state_version = 2;
+    EXPECT(162, deathboobs_database_update_group(database, &update, &map_cmd,
+                                                 &group, &result) == CORE_OK);
+    EXPECT(163, !group.closed && group.state_version == 3 && group.map_state_version == 2);
+    DeathboobsGroupCommand changed_cmd = map_cmd;
+    ++changed_cmd.fingerprint[0];
+    EXPECT(164, deathboobs_database_update_group(database, &update, &changed_cmd,
+                                                 &group, &result) == CORE_ALREADY_EXISTS);
+
+    const DeathboobsGroupCommand second_cmd = {.operation_id = 6, .fingerprint = {6}};
+    EXPECT(157, deathboobs_database_create_group(database, &create, &second_cmd,
+                                                 &group, &result) == CORE_OK);
+    EXPECT(158, group.id == 2 && group.owner_id == 1 && group.session.id == 3);
+    count = 0;
+    EXPECT(159, deathboobs_database_visit_groups(database, count_group, &count) == CORE_OK &&
+                count == 2);
+    EXPECT(160, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(161, file_remove(&path) == CORE_OK && fake_no_resources());
+}
+
 int main(void)
 {
     DeathboobsDatabase *database = NULL;
@@ -347,6 +484,7 @@ int main(void)
     check_participants();
     check_duplicate_participant(true);
     check_duplicate_participant(false);
+    check_group_lifecycle();
     check_passed();
     return 0;
 }
