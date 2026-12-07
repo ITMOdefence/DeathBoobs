@@ -2,6 +2,7 @@
 #include <testing/check.h>
 
 #include <deathboobs/database.h>
+#include <deathboobs/transaction.h>
 #include <sys/file.h>
 
 #define TEST_DB "/tmp/deathboobs_database_runtime.db"
@@ -66,6 +67,43 @@ int main(void)
     EXPECT(17, deathboobs_database_close(&database) == CORE_OK && !database);
     EXPECT(18, file_remove(&path) == CORE_OK);
     EXPECT(19, file_remove(&journal) == CORE_NOT_FOUND);
+
+    static const struct {
+        u32 size;
+        u8 kind;
+        u8 version;
+        ErrorCode expected;
+    } cases[] = {
+        {4, 1, 1, CORE_UNSUPPORTED},
+        {3, 1, 1, CORE_INVALID_ARGUMENT},
+        {4, 0, 1, CORE_INVALID_ARGUMENT},
+        {4, 1, 0, CORE_INVALID_ARGUMENT},
+    };
+    DeathboobsPageId page_id = 0;
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        DeathboobsPage page = {0};
+        DeathboobsStorage *storage = NULL;
+        DeathboobsTransaction *tx = NULL;
+        page.type = DEATHBOOBS_PAGE_TYPE_VERSIONED_RECORD;
+        page.payload_size = cases[i].size;
+        page.payload[0] = cases[i].kind;
+        page.payload[2] = cases[i].version;
+        EXPECT(20, deathboobs_transaction_open(&path, NULL, &storage) == CORE_OK);
+        EXPECT(21, deathboobs_transaction_begin(storage, NULL, &tx) == CORE_OK);
+        if (page_id == 0) {
+            EXPECT(22, deathboobs_transaction_page_append(tx, &page, &page_id) == CORE_OK);
+        } else {
+            page.id = page_id;
+            EXPECT(23, deathboobs_transaction_page_write(tx, &page) == CORE_OK);
+        }
+        EXPECT(24, deathboobs_transaction_commit(&tx) == CORE_OK);
+        EXPECT(25, deathboobs_storage_close(&storage) == CORE_OK);
+        EXPECT(26, deathboobs_database_open(&path, &database) == cases[i].expected);
+        EXPECT(27, database == NULL);
+    }
+
+    EXPECT(28, file_remove(&path) == CORE_OK);
+    EXPECT(29, file_remove(&journal) == CORE_NOT_FOUND);
     check_passed();
     return 0;
 }

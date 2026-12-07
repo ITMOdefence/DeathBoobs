@@ -78,7 +78,7 @@ static inline u32 crc32(const u8 *data, usize size)
 static inline bool page_type_valid(DeathboobsPageType type)
 {
     return type >= DEATHBOOBS_PAGE_TYPE_METADATA &&
-           type <= DEATHBOOBS_PAGE_TYPE_INDEX_RESERVED;
+           type <= DEATHBOOBS_PAGE_TYPE_VERSIONED_RECORD;
 }
 
 static inline ErrorCode encode_page(const DeathboobsPage *page, u8 *out)
@@ -119,8 +119,7 @@ static inline ErrorCode decode_page(u8 *input, DeathboobsPageId expected_id,
         return CORE_IO_ERROR;
     }
     raw_type = get_u16_le(input + 8);
-    if (raw_type < DEATHBOOBS_PAGE_TYPE_METADATA ||
-        raw_type > DEATHBOOBS_PAGE_TYPE_INDEX_RESERVED) {
+    if (!page_type_valid((DeathboobsPageType)raw_type)) {
         return CORE_IO_ERROR;
     }
     page.id = expected_id;

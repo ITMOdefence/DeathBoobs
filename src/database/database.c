@@ -3,6 +3,7 @@
 #include <deathboobs/transaction.h>
 #include <sys/memory.h>
 #include "../internal/bytes.h"
+#include "../internal/page_codec.h"
 
 typedef struct SessionEntry {
     DeathboobsGameSession record;
@@ -328,6 +329,19 @@ static ErrorCode replay_detection(DeathboobsDatabase *database,
     return CORE_OK;
 }
 
+static ErrorCode replay_versioned_record(const DeathboobsPage *page) {
+    if (page->payload_size < 4) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    u16 kind = get_u16_le(page->payload);
+    u16 version = get_u16_le(page->payload + 2);
+    if (kind == 0 || version == 0) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    /* No kind/version pairs are implemented yet. */
+    return CORE_UNSUPPORTED;
+}
+
 static ErrorCode rebuild(DeathboobsDatabase *database) {
     u64 count;
     ErrorCode error = deathboobs_storage_page_count(database->storage, &count);
@@ -359,6 +373,8 @@ static ErrorCode rebuild(DeathboobsDatabase *database) {
             if (error == CORE_OK) {
                 error = replay_detection(database, &record, page_id);
             }
+        } else if (page.type == DEATHBOOBS_PAGE_TYPE_VERSIONED_RECORD) {
+            error = replay_versioned_record(&page);
         } else {
             error = page.type == DEATHBOOBS_PAGE_TYPE_INVALID ?
                     CORE_INVALID_ARGUMENT : CORE_UNSUPPORTED;
