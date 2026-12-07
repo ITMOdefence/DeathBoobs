@@ -2,8 +2,12 @@
 #include <testing/check.h>
 
 #include <deathboobs/database.h>
+#include <deathboobs/record_codec.h>
 #include <deathboobs/transaction.h>
 #include <sys/file.h>
+
+#include "../fakes/punos_faults.h"
+#include "../../src/internal/database_write.h"
 
 #define TEST_DB "/tmp/deathboobs_database_runtime.db"
 #define TEST_JOURNAL TEST_DB ".journal"
@@ -22,6 +26,54 @@ static ErrorCode collect(const DeathboobsDetection *record, void *context)
     ++state->count;
     state->id = record->id;
     return CORE_OK;
+}
+
+static void check_batch_write(FakeOperation operation, const char *fault_path,
+    usize nth, usize partial, DeathboobsWriteOutcome expected, bool reusable)
+{
+    DeathboobsDatabase *database = NULL;
+    DeathboobsPage pages[3] = {0};
+    const usize count = sizeof(pages) / sizeof(pages[0]);
+    DeathboobsPageId first = 99;
+    DeathboobsWriteResult result;
+    DeathboobsGameSession session = {0};
+    EXPECT(30, deathboobs_database_open(&path, &database) == CORE_OK);
+
+    for (usize i = 0; i < count; ++i) {
+        session.id = i + 1;
+        session.started_at = 1000 + i;
+        session.status = DEATHBOOBS_SESSION_STATUS_ACTIVE;
+        pages[i].type = DEATHBOOBS_PAGE_TYPE_SESSIONS;
+        usize size;
+        EXPECT(31, deathboobs_game_session_encode(&session, pages[i].payload,
+                   sizeof(pages[i].payload), &size) == CORE_OK);
+        pages[i].payload_size = (u32)size;
+    }
+
+    fake_fail(operation, fault_path, nth, CORE_TIMEOUT, partial);
+    EXPECT(32, deathboobs_database_append_pages(database, pages, count, &first,
+                                               &result) == CORE_TIMEOUT);
+    EXPECT(33, first == 99 && result.outcome == expected &&
+               result.database_usable == reusable);
+    if (reusable) {
+        EXPECT(34, deathboobs_database_get_session(database, 1, &session) == CORE_NOT_FOUND);
+        EXPECT(35, deathboobs_database_append_pages(database, pages, count, &first,
+                                                   &result) == CORE_OK);
+        EXPECT(36, first == 1 && result.outcome == DEATHBOOBS_WRITE_SAVED &&
+                   result.database_usable);
+    } else {
+        EXPECT(37, deathboobs_database_get_session(database, 1, &session) == CORE_INVALID_STATE);
+    }
+
+    EXPECT(38, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(39, deathboobs_database_open(&path, &database) == CORE_OK);
+    for (usize i = 0; i < count; ++i) {
+        EXPECT(40, deathboobs_database_get_session(database, i + 1, &session) == CORE_OK);
+        EXPECT(41, session.id == i + 1 && session.started_at == 1000 + i);
+    }
+    EXPECT(42, deathboobs_database_get_session(database, count + 1, &session) == CORE_NOT_FOUND);
+    EXPECT(43, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(44, file_remove(&path) == CORE_OK && fake_no_resources());
 }
 
 int main(void)
@@ -104,6 +156,9 @@ int main(void)
 
     EXPECT(28, file_remove(&path) == CORE_OK);
     EXPECT(29, file_remove(&journal) == CORE_NOT_FOUND);
+    check_batch_write(FAKE_WRITE, TEST_DB, 2, 24, DEATHBOOBS_WRITE_NOT_SAVED, true);
+    check_batch_write(FAKE_FLUSH, "/tmp/", 2, 0, DEATHBOOBS_WRITE_UNKNOWN, false);
+    check_batch_write(FAKE_FREE, NULL, 1, 0, DEATHBOOBS_WRITE_SAVED, false);
     check_passed();
     return 0;
 }

@@ -6,6 +6,18 @@
 
 typedef struct DeathboobsDatabase DeathboobsDatabase;
 
+typedef enum DeathboobsWriteOutcome {
+    DEATHBOOBS_WRITE_UNKNOWN,
+    DEATHBOOBS_WRITE_NOT_SAVED,
+    DEATHBOOBS_WRITE_SAVED
+} DeathboobsWriteOutcome;
+
+typedef struct DeathboobsWriteResult {
+    DeathboobsWriteOutcome outcome;
+    /* If false for an open handle, close it and reopen before further use. */
+    bool database_usable;
+} DeathboobsWriteResult;
+
 /* Creation input: Database assigns id; all other rules match Detection. */
 typedef struct DeathboobsDetectionInput {
     DeathboobsSessionId session_id;

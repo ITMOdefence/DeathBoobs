@@ -48,7 +48,7 @@ for check_level in 0 2; do
                     (symbol ~ /^memory_(allocate|reallocate|free)$/ ||
                      symbol ~ /^deathboobs_(game_session|detection)_(encode|decode)$/ ||
                      symbol ~ /^deathboobs_storage_(close|page_count|page_read)$/ ||
-                     symbol ~ /^deathboobs_transaction_(open|begin|page_append|commit|rollback|can_rollback)$/)) {
+                     symbol ~ /^deathboobs_transaction_(open|begin|page_append|commit|rollback|can_rollback|outcome)$/)) {
                     next
                 }
                 print "Unexpected freestanding dependency in " object ": " symbol > "/dev/stderr"

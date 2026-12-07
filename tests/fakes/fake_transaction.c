@@ -168,6 +168,12 @@ ErrorCode deathboobs_transaction_page_write(DeathboobsTransaction *transaction,
     return CORE_UNSUPPORTED;
 }
 
+DeathboobsTransactionOutcome deathboobs_transaction_outcome(
+    const DeathboobsTransaction *transaction) {
+    return transaction && transaction == active_transaction
+        ? DEATHBOOBS_TRANSACTION_NOT_COMMITTED : DEATHBOOBS_TRANSACTION_UNKNOWN;
+}
+
 ErrorCode deathboobs_transaction_recover(DeathboobsStorage *storage,
                                          const String *journal_path) {
     (void)storage;

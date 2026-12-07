@@ -3,6 +3,7 @@
 #include <deathboobs/transaction.h>
 #include <sys/memory.h>
 #include "../internal/bytes.h"
+#include "../internal/database_write.h"
 #include "../internal/page_codec.h"
 
 typedef struct SessionEntry {
@@ -477,56 +478,84 @@ ErrorCode deathboobs_database_close(DeathboobsDatabase **out_database) {
     return close_error;
 }
 
-static ErrorCode abort_write(DeathboobsDatabase *database, ErrorCode original) {
-    ErrorCode error = deathboobs_transaction_rollback(&database->pending);
-    if (error != CORE_OK) {
-        database->poisoned = true;
-        return error;
-    }
-    return original;
-}
-
-static ErrorCode handle_commit_error(DeathboobsDatabase *database,
-                                     ErrorCode original) {
+static ErrorCode finish_failed_write(DeathboobsDatabase *database,
+    ErrorCode original, DeathboobsWriteResult *result) {
     bool can_rollback = false;
     ErrorCode error = deathboobs_transaction_can_rollback(
         database->pending, &can_rollback);
+    if (error == CORE_OK && can_rollback) {
+        error = deathboobs_transaction_rollback(&database->pending);
+        if (error == CORE_OK) {
+            return original;
+        }
+    }
+
+    database->poisoned = true;
+    result->database_usable = false;
+    switch (deathboobs_transaction_outcome(database->pending)) {
+    case DEATHBOOBS_TRANSACTION_COMMITTED:
+        result->outcome = DEATHBOOBS_WRITE_SAVED;
+        break;
+    case DEATHBOOBS_TRANSACTION_NOT_COMMITTED:
+        result->outcome = DEATHBOOBS_WRITE_NOT_SAVED;
+        break;
+    case DEATHBOOBS_TRANSACTION_UNKNOWN:
+        result->outcome = DEATHBOOBS_WRITE_UNKNOWN;
+        break;
+    }
+    return error == CORE_OK ? original : error;
+}
+
+ErrorCode deathboobs_database_append_pages(DeathboobsDatabase *database,
+    const DeathboobsPage *pages, usize count, DeathboobsPageId *out_first_page_id,
+    DeathboobsWriteResult *result) {
+    if (result == NULL) {
+        return CORE_INVALID_ARGUMENT;
+    }
+    result->outcome = DEATHBOOBS_WRITE_NOT_SAVED;
+    result->database_usable = database && !database->closing && !database->poisoned;
+    ErrorCode error = ready(database, true);
     if (error != CORE_OK) {
-        database->poisoned = true;
         return error;
     }
-    if (can_rollback) {
-        return abort_write(database, original);
+    if (pages == NULL || count == 0 || out_first_page_id == NULL) {
+        return CORE_INVALID_ARGUMENT;
     }
-    database->poisoned = true;
-    return original;
+    if (count > (u64)0xffffffffffffffffULL - database->page_count) {
+        return CORE_OVERFLOW;
+    }
+    error = deathboobs_transaction_begin(database->storage, NULL,
+                                         &database->pending);
+    if (error != CORE_OK) {
+        return error;
+    }
+
+    DeathboobsPageId first_page_id = database->page_count + 1;
+    for (usize index = 0; index < count; ++index) {
+        DeathboobsPageId page_id;
+        error = deathboobs_transaction_page_append(database->pending,
+                                                    &pages[index], &page_id);
+        if (error != CORE_OK) {
+            return finish_failed_write(database, error, result);
+        }
+        if (page_id != first_page_id + index) {
+            return finish_failed_write(database, CORE_INVALID_ARGUMENT, result);
+        }
+    }
+    error = deathboobs_transaction_commit(&database->pending);
+    if (error != CORE_OK) {
+        return finish_failed_write(database, error, result);
+    }
+    database->page_count += count;
+    *out_first_page_id = first_page_id;
+    result->outcome = DEATHBOOBS_WRITE_SAVED;
+    return CORE_OK;
 }
 
 static ErrorCode append_record(DeathboobsDatabase *database,
     const DeathboobsPage *page, DeathboobsPageId *out_page_id) {
-    if (database->page_count == (u64)0xffffffffffffffffULL) {
-        return CORE_OVERFLOW;
-    }
-    ErrorCode error = deathboobs_transaction_begin(database->storage, NULL,
-                                                   &database->pending);
-    if (error != CORE_OK) {
-        return error;
-    }
-    DeathboobsPageId page_id;
-    error = deathboobs_transaction_page_append(database->pending, page, &page_id);
-    if (error != CORE_OK) {
-        return abort_write(database, error);
-    }
-    if (page_id != database->page_count + 1) {
-        return abort_write(database, CORE_INVALID_ARGUMENT);
-    }
-    error = deathboobs_transaction_commit(&database->pending);
-    if (error != CORE_OK) {
-        return handle_commit_error(database, error);
-    }
-    ++database->page_count;
-    *out_page_id = page_id;
-    return CORE_OK;
+    DeathboobsWriteResult result;
+    return deathboobs_database_append_pages(database, page, 1, out_page_id, &result);
 }
 
 ErrorCode deathboobs_database_start_session(DeathboobsDatabase *database,
