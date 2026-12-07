@@ -30,6 +30,7 @@ INTEGRATION_PROGRAM := $(BUILD_DIR)/transaction_runtime
 HOST_INTEGRATION := $(BUILD_DIR)/transaction_host_test
 HOST_FAULTS := $(BUILD_DIR)/transaction_fault_test
 HOST_DATABASE := $(BUILD_DIR)/database_runtime_test
+HOST_GROUP_DETECTION := $(BUILD_DIR)/group_detection_runtime_test
 HOST_CPPFLAGS := -Itests/host/include $(CPPFLAGS)
 HOST_CFLAGS := -std=c11 -fno-builtin -Wall -Wextra -Werror
 HOST_SOURCES := src/storage/storage.c tests/host/punos_fakes.c
@@ -72,6 +73,10 @@ check-host: | $(BUILD_DIR)
 		src/codec/record_codec.c src/database/database.c \
 		tests/integration/database_runtime.c -o $(HOST_DATABASE)
 	$(HOST_DATABASE)
+	$(CC) $(HOST_CFLAGS) $(HOST_CPPFLAGS) $(HOST_SOURCES) $(TRANSACTION_SOURCES) \
+		src/codec/record_codec.c src/database/database.c \
+		tests/integration/group_detection_runtime.c -o $(HOST_GROUP_DETECTION)
+	$(HOST_GROUP_DETECTION)
 
 $(BUILD_DIR):
 	mkdir -p $@
@@ -103,7 +108,7 @@ $(BUILD_DIR)/database.o: src/database/database.c include/deathboobs/database.h \
                         src/internal/database_write.h src/internal/operation_record.h \
                         src/internal/participant_record.h src/internal/versioned_record.h \
                         src/internal/group_record.h src/internal/membership_record.h \
-                        src/internal/invitation_record.h \
+                        src/internal/invitation_record.h src/internal/group_detection_record.h \
                         Makefile | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 

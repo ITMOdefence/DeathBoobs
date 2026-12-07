@@ -14,6 +14,7 @@ typedef u64 DeathboobsTargetId;
 typedef u64 DeathboobsParticipantId;
 typedef u64 DeathboobsGroupId;
 typedef u64 DeathboobsInvitationId;
+typedef u64 DeathboobsMapPointId;
 typedef u64 DeathboobsTimestamp;
 
 /* IDs use this range. Zero is invalid, not an absence marker. */
@@ -179,5 +180,40 @@ typedef struct DeathboobsDetection {
     u16 frame_reference_size;
     u8 frame_reference[DEATHBOOBS_FRAME_REFERENCE_MAX_BYTES];
 } DeathboobsDetection;
+
+typedef struct DeathboobsGroupDetection {
+    DeathboobsDetection measurement;
+    DeathboobsGroupId group_id;
+    DeathboobsParticipantId author_id;
+    u64 coordinate_system_id;
+    DeathboobsMapPointId point_id;
+    /* A false flag means confidence is absent and its numeric field is zero. */
+    bool has_confidence;
+} DeathboobsGroupDetection;
+
+typedef enum DeathboobsMapPointType {
+    DEATHBOOBS_MAP_POINT_TYPE_DETECTION = 1
+} DeathboobsMapPointType;
+
+typedef struct DeathboobsMapPoint {
+    DeathboobsMapPointId id;
+    DeathboobsDetectionId detection_id;
+    DeathboobsGroupId group_id;
+    DeathboobsSessionId session_id;
+    u64 coordinate_system_id;
+    DeathboobsMapPointType type;
+    i32 x;
+    i32 y;
+    bool has_frame_reference;
+    u16 frame_reference_size;
+    u8 frame_reference[DEATHBOOBS_FRAME_REFERENCE_MAX_BYTES];
+} DeathboobsMapPoint;
+
+typedef struct DeathboobsGroupDetectionResult {
+    DeathboobsGroupDetection detection;
+    DeathboobsMapPoint point;
+    u64 state_version;
+    u64 map_state_version;
+} DeathboobsGroupDetectionResult;
 
 #endif

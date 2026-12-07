@@ -51,7 +51,8 @@ typedef enum DeathboobsGroupOperationKind {
     DEATHBOOBS_OPERATION_LEAVE_GROUP = 5,
     DEATHBOOBS_OPERATION_CREATE_INVITATION = 6,
     DEATHBOOBS_OPERATION_REVOKE_INVITATION = 7,
-    DEATHBOOBS_OPERATION_JOIN_BY_INVITATION = 8
+    DEATHBOOBS_OPERATION_JOIN_BY_INVITATION = 8,
+    DEATHBOOBS_OPERATION_SAVE_GROUP_DETECTION = 9
 } DeathboobsGroupOperationKind;
 
 typedef struct DeathboobsGroupCommand {
@@ -94,6 +95,16 @@ typedef struct DeathboobsDetectionInput {
     u16 frame_reference_size;
     u8 frame_reference[DEATHBOOBS_FRAME_REFERENCE_MAX_BYTES];
 } DeathboobsDetectionInput;
+
+typedef struct DeathboobsGroupDetectionInput {
+    DeathboobsDetectionInput measurement;
+    DeathboobsGroupId group_id;
+    DeathboobsParticipantId author_id;
+    u64 coordinate_system_id;
+    bool has_confidence;
+} DeathboobsGroupDetectionInput;
+
+typedef ErrorCode (*DeathboobsMapPointVisitor)(const DeathboobsMapPoint *point, void *context);
 
 /*
  * Called in ascending (timestamp, detection_id) order. record is a borrowed
@@ -228,6 +239,22 @@ ErrorCode deathboobs_database_join_group_by_invitation(DeathboobsDatabase *datab
     const DeathboobsInvitationVerifier *verifier, DeathboobsTimestamp joined_at,
     const DeathboobsGroupCommand *command, DeathboobsGroupMembership *out_membership,
     DeathboobsWriteResult *result);
+
+/* Saves the detection and its map point together. Exact retries return the
+ * original IDs and versions. An absent confidence has a zero numeric field.
+ */
+ErrorCode deathboobs_database_save_group_detection(DeathboobsDatabase *database,
+    const DeathboobsGroupDetectionInput *input, const DeathboobsGroupCommand *command,
+    DeathboobsGroupDetectionResult *out_detection, DeathboobsWriteResult *result);
+ErrorCode deathboobs_database_get_group_detection(DeathboobsDatabase *database,
+    DeathboobsDetectionId id, DeathboobsGroupDetection *out_detection);
+ErrorCode deathboobs_database_get_map_point(DeathboobsDatabase *database,
+    DeathboobsMapPointId id, DeathboobsMapPoint *out_point);
+/* Visits the group's points in ascending ID order. The same callback rules
+ * as visit_groups apply.
+ */
+ErrorCode deathboobs_database_visit_group_points(DeathboobsDatabase *database,
+    DeathboobsGroupId group_id, DeathboobsMapPointVisitor visitor, void *context);
 
 /*
  * Mutations validate input, reserve index memory, then perform one append via
