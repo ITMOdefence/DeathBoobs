@@ -48,7 +48,10 @@ typedef enum DeathboobsGroupOperationKind {
     DEATHBOOBS_OPERATION_UPDATE_GROUP = 2,
     DEATHBOOBS_OPERATION_CLOSE_GROUP = 3,
     DEATHBOOBS_OPERATION_ADD_GROUP_MEMBER = 4,
-    DEATHBOOBS_OPERATION_LEAVE_GROUP = 5
+    DEATHBOOBS_OPERATION_LEAVE_GROUP = 5,
+    DEATHBOOBS_OPERATION_CREATE_INVITATION = 6,
+    DEATHBOOBS_OPERATION_REVOKE_INVITATION = 7,
+    DEATHBOOBS_OPERATION_JOIN_BY_INVITATION = 8
 } DeathboobsGroupOperationKind;
 
 typedef struct DeathboobsGroupCommand {
@@ -197,6 +200,34 @@ ErrorCode deathboobs_database_get_group_membership(DeathboobsDatabase *database,
  */
 ErrorCode deathboobs_database_visit_group_members(DeathboobsDatabase *database,
     DeathboobsGroupId group_id, DeathboobsMembershipVisitor visitor, void *context);
+
+/* The authenticated owner issues invitations for an open group and can revoke them.
+ * Verifiers are unique across the database, including revoked invitations.
+ * Read results and saved responses contain invitation metadata only.
+ */
+ErrorCode deathboobs_database_create_invitation(DeathboobsDatabase *database,
+    DeathboobsGroupId group_id, DeathboobsParticipantId author_id,
+    const DeathboobsInvitationVerifier *verifier, DeathboobsTimestamp created_at,
+    const DeathboobsGroupCommand *command, DeathboobsInvitation *out_invitation,
+    DeathboobsWriteResult *result);
+ErrorCode deathboobs_database_revoke_invitation(DeathboobsDatabase *database,
+    DeathboobsGroupId group_id, DeathboobsParticipantId author_id,
+    DeathboobsInvitationId invitation_id, DeathboobsTimestamp revoked_at,
+    const DeathboobsGroupCommand *command, DeathboobsInvitation *out_invitation,
+    DeathboobsWriteResult *result);
+ErrorCode deathboobs_database_get_invitation(DeathboobsDatabase *database,
+    DeathboobsInvitationId id, DeathboobsInvitation *out_invitation);
+ErrorCode deathboobs_database_find_invitation(DeathboobsDatabase *database,
+    const DeathboobsInvitationVerifier *verifier, DeathboobsInvitation *out_invitation);
+/* The authenticated participant joins the specified group. A revoked
+ * invitation rejects new requests, including for an existing membership.
+ * Exact retries still return the original saved response.
+ */
+ErrorCode deathboobs_database_join_group_by_invitation(DeathboobsDatabase *database,
+    DeathboobsGroupId group_id, DeathboobsParticipantId participant_id,
+    const DeathboobsInvitationVerifier *verifier, DeathboobsTimestamp joined_at,
+    const DeathboobsGroupCommand *command, DeathboobsGroupMembership *out_membership,
+    DeathboobsWriteResult *result);
 
 /*
  * Mutations validate input, reserve index memory, then perform one append via

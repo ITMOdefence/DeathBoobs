@@ -13,6 +13,7 @@ typedef u64 DeathboobsDetectionId;
 typedef u64 DeathboobsTargetId;
 typedef u64 DeathboobsParticipantId;
 typedef u64 DeathboobsGroupId;
+typedef u64 DeathboobsInvitationId;
 typedef u64 DeathboobsTimestamp;
 
 /* IDs use this range. Zero is invalid, not an absence marker. */
@@ -133,6 +134,21 @@ typedef struct DeathboobsGroupMembership {
     DeathboobsTimestamp joined_at;
     DeathboobsTimestamp left_at; /* Present only when active is false. */
 } DeathboobsGroupMembership;
+
+#define DEATHBOOBS_INVITATION_VERIFIER_SIZE 32
+
+/* A backend-computed verification value. Never pass the original code here. */
+typedef struct DeathboobsInvitationVerifier {
+    u8 bytes[DEATHBOOBS_INVITATION_VERIFIER_SIZE];
+} DeathboobsInvitationVerifier;
+
+typedef struct DeathboobsInvitation {
+    DeathboobsInvitationId id;
+    DeathboobsGroupId group_id;
+    DeathboobsTimestamp created_at;
+    DeathboobsTimestamp revoked_at; /* Present only when revoked is true. */
+    bool revoked;
+} DeathboobsInvitation;
 
 /*
  * An immutable detection in an existing active session. Database validates

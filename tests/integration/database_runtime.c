@@ -509,6 +509,137 @@ static void check_membership_lifecycle(void)
     EXPECT(202, file_remove(&path) == CORE_OK && fake_no_resources());
 }
 
+static void check_invitation_lifecycle(void)
+{
+    DeathboobsDatabase *database = NULL;
+    DeathboobsWriteResult result;
+    DeathboobsGroup group;
+    DeathboobsParticipant participant;
+    DeathboobsGroupMembership membership;
+    DeathboobsInvitation invitation;
+    DeathboobsGroupCreateInput create = {
+        .owner_stable_id = {"owner", 5}, .owner_display_name = {"Owner", 5},
+        .name = {"Group", 5}, .created_at = 1000,
+        .map = {.map_id = 1, .map_version = 1, .coordinate_system_id = 1,
+                .min_x = -1, .min_y = -1, .max_x = 1, .max_y = 1,
+                .scale_ppm = DEATHBOOBS_MAP_SCALE_ONE},
+    };
+    const String member_identity = {"member", 6};
+    const String other_identity = {"other", 5};
+    const String name = {"Member", 6};
+    const DeathboobsInvitationVerifier first = {.bytes = {[31] = 9}};
+    const DeathboobsInvitationVerifier second = {.bytes = {[31] = 2}};
+    const DeathboobsGroupCommand first_group = {.operation_id = 1, .fingerprint = {1}};
+    const DeathboobsGroupCommand second_group = {.operation_id = 2, .fingerprint = {2}};
+    const DeathboobsGroupCommand issue = {.operation_id = 3, .fingerprint = {3}};
+    const DeathboobsGroupCommand issue_other = {.operation_id = 4, .fingerprint = {4}};
+    const DeathboobsGroupCommand join = {.operation_id = 5, .fingerprint = {5}};
+    const DeathboobsGroupCommand join_again = {.operation_id = 6, .fingerprint = {6}};
+    const DeathboobsGroupCommand leave = {.operation_id = 7, .fingerprint = {7}};
+    const DeathboobsGroupCommand rejoin = {.operation_id = 8, .fingerprint = {8}};
+    const DeathboobsGroupCommand revoke = {.operation_id = 9, .fingerprint = {9}};
+    const DeathboobsGroupCommand new_join = {.operation_id = 10, .fingerprint = {10}};
+    const DeathboobsGroupCommand close = {.operation_id = 11, .fingerprint = {11}};
+    const DeathboobsGroupCommand revoke_other = {.operation_id = 12, .fingerprint = {12}};
+
+    EXPECT(203, deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT(204, deathboobs_database_create_group(database, &create, &first_group,
+                                                 &group, &result) == CORE_OK && group.id == 1);
+    EXPECT(205, deathboobs_database_create_group(database, &create, &second_group,
+                                                 &group, &result) == CORE_OK && group.id == 2);
+    EXPECT(206, deathboobs_database_register_participant(database, &member_identity, &name,
+                                                         &participant, &result) == CORE_OK &&
+                participant.id == 2);
+    EXPECT(207, deathboobs_database_register_participant(database, &other_identity, &name,
+                                                         &participant, &result) == CORE_OK &&
+                participant.id == 3);
+    EXPECT(208, deathboobs_database_create_invitation(database, 1, 2, &first, 1050, &issue,
+                                                     &invitation, &result) == CORE_PERMISSION_DENIED);
+    EXPECT(209, deathboobs_database_create_invitation(database, 1, 1, &first, 1050, &issue,
+                                                     &invitation, &result) == CORE_OK &&
+                invitation.id == 1 && invitation.created_at == 1050 && !invitation.revoked);
+    EXPECT(210, deathboobs_database_create_invitation(database, 2, 1, &first, 1050, &issue,
+                                                     &invitation, &result) == CORE_ALREADY_EXISTS);
+    EXPECT(211, deathboobs_database_create_invitation(database, 1, 1, &second, 1050, &issue_other,
+                                                     &invitation, &result) == CORE_OK && invitation.id == 2);
+    EXPECT(212, deathboobs_database_find_invitation(database, &first, &invitation) == CORE_OK &&
+                invitation.id == 1);
+    EXPECT(213, deathboobs_database_get_invitation(database, 2, &invitation) == CORE_OK &&
+                invitation.group_id == 1);
+    EXPECT(214, deathboobs_database_join_group_by_invitation(database, 2, 2, &first, 1100, &join,
+                                                             &membership, &result) == CORE_NOT_FOUND);
+
+    fake_fail(FAKE_WRITE, TEST_DB, 2, CORE_TIMEOUT, 24);
+    EXPECT(215, deathboobs_database_join_group_by_invitation(database, 1, 2, &first, 1100, &join,
+                                                             &membership, &result) == CORE_TIMEOUT);
+    EXPECT(216, result.outcome == DEATHBOOBS_WRITE_NOT_SAVED);
+    EXPECT(217, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(218, deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT(219, deathboobs_database_get_group_membership(database, 1, 2, &membership) == CORE_NOT_FOUND);
+    EXPECT(220, deathboobs_database_get_group(database, 1, &group) == CORE_OK &&
+                group.state_version == 3 && group.map_state_version == 1);
+    EXPECT(221, deathboobs_database_join_group_by_invitation(database, 1, 2, &first, 1100, &join,
+                                                             &membership, &result) == CORE_OK &&
+                membership.active && membership.joined_at == 1100);
+    EXPECT(222, deathboobs_database_join_group_by_invitation(database, 1, 2, &second, 1150, &join_again,
+                                                             &membership, &result) == CORE_OK &&
+                membership.joined_at == 1100);
+    EXPECT(223, deathboobs_database_get_group(database, 1, &group) == CORE_OK &&
+                group.state_version == 4 && group.map_state_version == 1);
+    EXPECT(224, deathboobs_database_leave_group(database, 1, 2, 1200, &leave,
+                                                &membership, &result) == CORE_OK);
+    EXPECT(225, deathboobs_database_join_group_by_invitation(database, 1, 2, &first, 1250, &rejoin,
+                                                             &membership, &result) == CORE_OK &&
+                membership.active && membership.joined_at == 1250);
+    EXPECT(226, deathboobs_database_revoke_invitation(database, 1, 2, 1, 1300, &revoke,
+                                                     &invitation, &result) == CORE_PERMISSION_DENIED);
+    fake_fail(FAKE_WRITE, TEST_DB, 2, CORE_TIMEOUT, 24);
+    EXPECT(227, deathboobs_database_revoke_invitation(database, 1, 1, 1, 1300, &revoke,
+                                                     &invitation, &result) == CORE_TIMEOUT);
+    EXPECT(228, deathboobs_database_get_invitation(database, 1, &invitation) == CORE_OK &&
+                !invitation.revoked);
+    EXPECT(229, deathboobs_database_revoke_invitation(database, 1, 1, 1, 1300, &revoke,
+                                                     &invitation, &result) == CORE_OK &&
+                invitation.revoked && invitation.revoked_at == 1300);
+    EXPECT(230, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(231, deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT(232, deathboobs_database_find_invitation(database, &first, &invitation) == CORE_OK &&
+                invitation.id == 1 && invitation.revoked && invitation.revoked_at == 1300);
+    EXPECT(248, deathboobs_database_create_invitation(database, 2, 1, &first, 1050, &issue,
+                                                     &invitation, &result) == CORE_ALREADY_EXISTS);
+    const DeathboobsOperationKey issue_key = {.author_id = 1, .group_id = 1, .operation_id = 3};
+    DeathboobsOperationResult saved;
+    EXPECT(249, deathboobs_database_get_operation_result(database, &issue_key, &saved) == CORE_OK &&
+                saved.response_size == 45 && saved.state_version == 2);
+    EXPECT(233, deathboobs_database_find_invitation(database, &second, &invitation) == CORE_OK &&
+                invitation.id == 2 && !invitation.revoked);
+    EXPECT(234, deathboobs_database_join_group_by_invitation(database, 1, 3, &first, 1320, &new_join,
+                                                             &membership, &result) == CORE_INVALID_STATE);
+    EXPECT(235, deathboobs_database_join_group_by_invitation(database, 1, 2, &first, 1320, &new_join,
+                                                             &membership, &result) == CORE_INVALID_STATE);
+    EXPECT(236, deathboobs_database_join_group_by_invitation(database, 1, 2, &first, 1100, &join,
+                                                             &membership, &result) == CORE_OK &&
+                membership.joined_at == 1100);
+    EXPECT(237, deathboobs_database_get_group_membership(database, 1, 2, &membership) == CORE_OK &&
+                membership.joined_at == 1250);
+    EXPECT(238, deathboobs_database_get_group(database, 1, &group) == CORE_OK &&
+                group.state_version == 7 && group.map_state_version == 1);
+    EXPECT(239, deathboobs_database_close_group(database, 1, 1, 1400, &close,
+                                                &group, &result) == CORE_OK && group.state_version == 8);
+    EXPECT(240, deathboobs_database_join_group_by_invitation(database, 1, 3, &second, 1450, &new_join,
+                                                             &membership, &result) == CORE_INVALID_STATE);
+    EXPECT(241, deathboobs_database_revoke_invitation(database, 1, 1, 2, 1500, &revoke_other,
+                                                     &invitation, &result) == CORE_OK);
+    EXPECT(242, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(243, deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT(244, deathboobs_database_get_invitation(database, 2, &invitation) == CORE_OK &&
+                invitation.revoked && invitation.revoked_at == 1500);
+    EXPECT(245, deathboobs_database_get_group(database, 1, &group) == CORE_OK &&
+                group.closed && group.state_version == 9);
+    EXPECT(246, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(247, file_remove(&path) == CORE_OK && fake_no_resources());
+}
+
 int main(void)
 {
     DeathboobsDatabase *database = NULL;
@@ -601,6 +732,7 @@ int main(void)
     check_duplicate_participant(false);
     check_group_lifecycle();
     check_membership_lifecycle();
+    check_invitation_lifecycle();
     check_passed();
     return 0;
 }
