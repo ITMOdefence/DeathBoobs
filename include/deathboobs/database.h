@@ -105,6 +105,8 @@ typedef struct DeathboobsGroupDetectionInput {
     DeathboobsParticipantId author_id;
     u64 coordinate_system_id;
     bool has_confidence;
+    bool has_geo;
+    DeathboobsGeoPoint geo;
 } DeathboobsGroupDetectionInput;
 
 typedef ErrorCode (*DeathboobsMapPointVisitor)(const DeathboobsMapPoint *point, void *context);
@@ -115,6 +117,8 @@ typedef struct DeathboobsMapSnapshotPoint {
     DeathboobsMapPointType type;
     i32 x;
     i32 y;
+    bool has_geo;
+    DeathboobsGeoPoint geo;
 } DeathboobsMapSnapshotPoint;
 
 typedef struct DeathboobsMapSnapshotCursor {
@@ -286,6 +290,10 @@ ErrorCode deathboobs_database_join_group_by_invitation(DeathboobsDatabase *datab
 ErrorCode deathboobs_database_save_group_detection(DeathboobsDatabase *database,
     const DeathboobsGroupDetectionInput *input, const DeathboobsGroupCommand *command,
     DeathboobsGroupDetectionResult *out_detection, DeathboobsWriteResult *result);
+/* Only look up a previously committed local-coordinate command. */
+ErrorCode deathboobs_database_replay_legacy_group_detection(DeathboobsDatabase *database,
+    const DeathboobsGroupDetectionInput *input, const DeathboobsGroupCommand *command,
+    DeathboobsGroupDetectionResult *out_detection);
 ErrorCode deathboobs_database_get_group_detection(DeathboobsDatabase *database,
     DeathboobsDetectionId id, DeathboobsGroupDetection *out_detection);
 ErrorCode deathboobs_database_get_map_point(DeathboobsDatabase *database,

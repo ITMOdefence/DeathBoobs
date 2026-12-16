@@ -157,6 +157,42 @@ static void check_map_snapshot(void)
     EXPECT(66, deathboobs_database_read_map_snapshot(database, group.id, &page.cursor, points, 2,
                                                      &page) == CORE_OK &&
                page.status == DEATHBOOBS_MAP_SNAPSHOT_RESTART && page.map_state_version == 6);
+    DeathboobsGroupCommand geo_cmd = {.operation_id = 10};
+    EXPECT(71, deathboobs_database_replay_legacy_group_detection(database, &input, &another_point,
+                                                                &detection) == CORE_OK && detection.point.id == 5);
+    EXPECT(72, deathboobs_database_replay_legacy_group_detection(database, &input, &geo_cmd,
+                                                                &detection) == CORE_NOT_FOUND);
+    input.measurement.x++;
+    EXPECT(73, deathboobs_database_replay_legacy_group_detection(database, &input, &another_point,
+                                                                &detection) == CORE_ALREADY_EXISTS);
+    input.has_geo = true;
+    input.geo = (DeathboobsGeoPoint){-90000001, 180000000};
+    EXPECT(74, deathboobs_database_save_group_detection(database, &input, &geo_cmd,
+                                                        &detection, &result) == CORE_INVALID_ARGUMENT);
+    input.geo.latitude_e6++;
+    EXPECT(75, deathboobs_database_save_group_detection(database, &input, &another_point,
+                                                        &detection, &result) == CORE_ALREADY_EXISTS);
+    EXPECT(76, deathboobs_database_save_group_detection(database, &input, &geo_cmd,
+                                                        &detection, &result) == CORE_OK &&
+               detection.point.id == 6 && detection.point.x == 0 && detection.point.has_geo);
+    EXPECT(77, deathboobs_database_close(&database) == CORE_OK);
+    EXPECT(78, deathboobs_database_open(&path, &database) == CORE_OK);
+    EXPECT(79, deathboobs_database_save_group_detection(database, &input, &geo_cmd,
+                                                        &detection, &result) == CORE_OK &&
+               detection.point.id == 6 && detection.map_state_version == 7);
+    input.geo.longitude_e6--;
+    EXPECT(80, deathboobs_database_save_group_detection(database, &input, &geo_cmd,
+                                                        &detection, &result) == CORE_ALREADY_EXISTS);
+    DeathboobsMapSnapshotPoint mixed[5];
+    EXPECT(81, deathboobs_database_read_map_snapshot(database, group.id, NULL, mixed, 5, &page) == CORE_OK &&
+               page.point_count == 5 && !mixed[3].has_geo && mixed[4].has_geo &&
+               mixed[4].geo.latitude_e6 == -90000000 && mixed[4].geo.longitude_e6 == 180000000);
+    DeathboobsMapPoint point;
+    EXPECT(82, deathboobs_database_get_map_point(database, 6, &point) == CORE_OK &&
+               point.has_geo && point.geo.longitude_e6 == 180000000 && !point.x && !point.y);
+    EXPECT(83, deathboobs_database_get_group_detection(database, point.detection_id,
+                                                       &detection.detection) == CORE_OK &&
+               detection.detection.has_geo && detection.detection.geo.latitude_e6 == -90000000);
     EXPECT(67, deathboobs_database_close(&database) == CORE_OK);
     EXPECT(68, file_remove(&path) == CORE_OK && fake_no_resources());
 }

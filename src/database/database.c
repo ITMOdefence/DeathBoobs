@@ -2606,26 +2606,19 @@ static ErrorCode replay_group_detection_command(DeathboobsDatabase *database,
     return CORE_OK;
 }
 
-ErrorCode deathboobs_database_save_group_detection(DeathboobsDatabase *database,
-    const DeathboobsGroupDetectionInput *input, const DeathboobsGroupCommand *command,
-    DeathboobsGroupDetectionResult *out_detection, DeathboobsWriteResult *result) {
-    ErrorCode error = prepare_write(database, result);
-    if (error != CORE_OK) {
-        return error;
-    }
-    if (input == NULL || input->group_id == 0 || out_detection == NULL) {
+static ErrorCode prepare_detection_request(const DeathboobsGroupDetectionInput *input,
+    const DeathboobsGroupCommand *command, DeathboobsOperationRequest *request,
+    DeathboobsGroupDetection *detection) {
+    if (input == NULL || input->group_id == 0) {
         return CORE_INVALID_ARGUMENT;
     }
-    DeathboobsOperationRequest request;
     OperationFingerprint fingerprint;
-    error = init_group_request(input->group_id, input->author_id, command,
-                               DEATHBOOBS_OPERATION_SAVE_GROUP_DETECTION, &request, &fingerprint);
+    ErrorCode error = init_group_request(input->group_id, input->author_id, command,
+                               DEATHBOOBS_OPERATION_SAVE_GROUP_DETECTION, request, &fingerprint);
     if (error != CORE_OK) {
         return error;
     }
-    DeathboobsGroupDetectionResult record;
-    deathboobs_bytes_zero(&record, sizeof(record));
-    DeathboobsGroupDetection *detection = &record.detection;
+    deathboobs_bytes_zero(detection, sizeof(*detection));
     detection->group_id = input->group_id;
     detection->author_id = input->author_id;
     detection->coordinate_system_id = input->coordinate_system_id;
@@ -2637,6 +2630,13 @@ ErrorCode deathboobs_database_save_group_detection(DeathboobsDatabase *database,
      * the input before a detection ID is allocated.
      */
     initialize_detection(&detection->measurement, DEATHBOOBS_ID_MIN, &input->measurement);
+    if (input->has_geo) {
+        if (!geo_valid(input->geo)) return CORE_INVALID_ARGUMENT;
+        detection->has_geo = true;
+        detection->geo = input->geo;
+        detection->measurement.x = 0;
+        detection->measurement.y = 0;
+    }
     u8 measurement[DEATHBOOBS_DETECTION_ENCODED_MAX_SIZE];
     usize measurement_size;
     error = deathboobs_detection_encode(&detection->measurement, measurement,
@@ -2648,7 +2648,40 @@ ErrorCode deathboobs_database_save_group_detection(DeathboobsDatabase *database,
     u8 has_confidence = input->has_confidence;
     operation_fingerprint_bytes(&fingerprint, &has_confidence, 1);
     operation_fingerprint_blob(&fingerprint, measurement, (u32)measurement_size);
-    operation_fingerprint_finish(&fingerprint, request.fingerprint);
+    if (input->has_geo) {
+        u8 suffix[1 + DB_GEO_SIZE] = {DB_GROUP_DETECTION_GEO_VERSION};
+        encode_geo(suffix + 1, input->geo);
+        operation_fingerprint_bytes(&fingerprint, suffix, sizeof(suffix));
+    }
+    operation_fingerprint_finish(&fingerprint, request->fingerprint);
+    return CORE_OK;
+}
+
+ErrorCode deathboobs_database_replay_legacy_group_detection(DeathboobsDatabase *database,
+    const DeathboobsGroupDetectionInput *input, const DeathboobsGroupCommand *command,
+    DeathboobsGroupDetectionResult *out_detection) {
+    if (!input || input->has_geo || !out_detection) return CORE_INVALID_ARGUMENT;
+    DeathboobsOperationRequest request;
+    DeathboobsGroupDetection detection;
+    ErrorCode error = prepare_detection_request(input, command, &request, &detection);
+    if (error != CORE_OK) return error;
+    DeathboobsWriteResult result;
+    return replay_group_detection_command(database, &request, out_detection, &result);
+}
+
+ErrorCode deathboobs_database_save_group_detection(DeathboobsDatabase *database,
+    const DeathboobsGroupDetectionInput *input, const DeathboobsGroupCommand *command,
+    DeathboobsGroupDetectionResult *out_detection, DeathboobsWriteResult *result) {
+    ErrorCode error = prepare_write(database, result);
+    if (error != CORE_OK) {
+        return error;
+    }
+    if (!out_detection) return CORE_INVALID_ARGUMENT;
+    DeathboobsOperationRequest request;
+    DeathboobsGroupDetectionResult record = {0};
+    DeathboobsGroupDetection *detection = &record.detection;
+    error = prepare_detection_request(input, command, &request, detection);
+    if (error != CORE_OK) return error;
     error = replay_group_detection_command(database, &request, out_detection, result);
     if (error != CORE_NOT_FOUND) {
         return error;
@@ -2659,6 +2692,11 @@ ErrorCode deathboobs_database_save_group_detection(DeathboobsDatabase *database,
                                              &group_position, &session_position);
     if (error != CORE_OK) {
         return error;
+    }
+    if (!detection->has_geo &&
+        (detection->measurement.x < group.map.min_x || detection->measurement.x > group.map.max_x ||
+         detection->measurement.y < group.map.min_y || detection->measurement.y > group.map.max_y)) {
+        return CORE_INVALID_ARGUMENT;
     }
     if (database->max_detection_id == DEATHBOOBS_ID_MAX || database->max_point_id == DEATHBOOBS_ID_MAX ||
         group.state_version == DEATHBOOBS_ID_MAX) {
@@ -2860,6 +2898,8 @@ ErrorCode deathboobs_database_read_map_snapshot(DeathboobsDatabase *database,
         out_point->id = point->id;
         out_point->detection_id = point->detection_id;
         out_point->type = point->type;
+        out_point->has_geo = point->has_geo;
+        out_point->geo = point->geo;
         out_point->x = point->x;
         out_point->y = point->y;
         ++page.point_count;
