@@ -181,6 +181,12 @@ typedef struct DeathboobsDetection {
     u8 frame_reference[DEATHBOOBS_FRAME_REFERENCE_MAX_BYTES];
 } DeathboobsDetection;
 
+/* WGS 84, signed millionths of a degree. Zero is a valid position. */
+typedef struct DeathboobsGeoPoint {
+    i32 latitude_e6;
+    i32 longitude_e6;
+} DeathboobsGeoPoint;
+
 typedef struct DeathboobsGroupDetection {
     DeathboobsDetection measurement;
     DeathboobsGroupId group_id;
@@ -189,6 +195,8 @@ typedef struct DeathboobsGroupDetection {
     DeathboobsMapPointId point_id;
     /* A false flag means confidence is absent and its numeric field is zero. */
     bool has_confidence;
+    bool has_geo;
+    DeathboobsGeoPoint geo;
 } DeathboobsGroupDetection;
 
 typedef enum DeathboobsMapPointType {
@@ -207,6 +215,8 @@ typedef struct DeathboobsMapPoint {
     bool has_frame_reference;
     u16 frame_reference_size;
     u8 frame_reference[DEATHBOOBS_FRAME_REFERENCE_MAX_BYTES];
+    bool has_geo;
+    DeathboobsGeoPoint geo;
 } DeathboobsMapPoint;
 
 typedef struct DeathboobsGroupDetectionResult {
